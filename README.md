@@ -135,3 +135,7 @@ DJM_DEPLOY_HOST=<ssh 主机> sh scripts/upload-launcher-update.sh
 
 - 不再有占位游戏和演示数据；没有真实在线人数时显示「—」。
 - 尚未包含：代码签名（Windows Authenticode；与上面的更新签名无关）。
+
+## 许可证
+
+[MIT](LICENSE)
