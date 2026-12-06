@@ -2,7 +2,6 @@
   "launcherId": "dianjingmiao-launcher",
   "channel": "official",
   "region": "cn",
-  "primaryGame": "glorton",
   "server": {
     "url": "https://djm.pheobe.net:9443"
   }

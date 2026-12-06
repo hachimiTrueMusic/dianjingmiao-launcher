@@ -216,8 +216,7 @@ paths:
         Lists every file of the current game version with its size and SHA-256.
         The launcher downloads only files whose hash differs from the local copy,
         so the same manifest drives install, update and repair. File URLs accept
-        HTTP Range requests for resuming. A file URL may be absolute when the
-        files are served by the game's own download site.
+        HTTP Range requests for resuming.
       responses:
         '200':
           description: Install manifest
@@ -292,9 +291,9 @@ paths:
   /v1/catalog:
     get:
       operationId: getCatalog
-      summary: Game catalog shown by the launcher (built-in games plus games published by developers)
+      summary: Game catalog shown by the launcher (every game is published by its developer)
       description: >-
-        Entries follow shared/catalog.json. Images of published games are given as /assets/<sha256>.<webp|png|jpg>;
+        Store entries uploaded with the publish tool. Images are given as /assets/<sha256>.<webp|png|jpg>;
         the client downloads, verifies and caches them.
       responses:
         '200':
@@ -462,7 +461,6 @@ components:
           maxItems: 32
           items: {type: string}
           description: Command-line arguments the launcher passes to the program.
-        build: {type: integer, description: Build number from the game's own release site, when it has one.}
         notes:
           type: array
           items: {type: string}

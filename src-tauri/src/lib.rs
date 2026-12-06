@@ -370,7 +370,7 @@ fn get_state(app: AppHandle, state: State<'_, AppState>) -> Value {
     let running: Vec<String> = state.running.lock().unwrap().iter().cloned().collect();
     json!({
         "catalog": *state.catalog.lock().unwrap(),
-        "appConfig": { "launcherId": state.config.launcher_id, "channel": state.config.channel, "primaryGame": state.config.primary_game },
+        "appConfig": { "launcherId": state.config.launcher_id, "channel": state.config.channel },
         "version": app.package_info().version.to_string(),
         "platform": std::env::consts::OS,
         "settings": state.settings(),
@@ -668,7 +668,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     std::fs::create_dir_all(&data_dir)?;
     let settings = Settings::load(&data_dir);
-    let catalog = catalog::load(&data_dir, &settings::catalog().0);
+    let catalog = catalog::load(&data_dir);
     let games_info = settings::games_info(&catalog);
 
     let handle = app.handle().clone();
@@ -862,11 +862,11 @@ mod tests {
 
     #[test]
     fn links_and_urls() {
-        assert_eq!(parse_link(&["app".into(), "--game=glorton".into()]), Some(json!({ "gameId": "glorton" })));
-        assert_eq!(parse_link(&["dianjingmiao://game/glorton/".into()]), Some(json!({ "gameId": "glorton" })));
+        assert_eq!(parse_link(&["app".into(), "--game=demo".into()]), Some(json!({ "gameId": "demo" })));
+        assert_eq!(parse_link(&["dianjingmiao://game/demo/".into()]), Some(json!({ "gameId": "demo" })));
         assert_eq!(parse_link(&["dianjingmiao://lobby".into()]), Some(json!({ "view": "lobby" })));
-        assert_eq!(parse_link(&["dianjingmiao://join/glorton/AB12/".into()]), Some(json!({ "gameId": "glorton", "join": "AB12" })));
-        assert_eq!(parse_link(&["dianjingmiao://join/glorton/a b".into()]), None);
+        assert_eq!(parse_link(&["dianjingmiao://join/demo/AB12/".into()]), Some(json!({ "gameId": "demo", "join": "AB12" })));
+        assert_eq!(parse_link(&["dianjingmiao://join/demo/a b".into()]), None);
         assert_eq!(parse_link(&["--other".into()]), None);
         let url = game_url("test.game", "data/world.pak");
         assert!(url.as_str().ends_with("/test.game/data/world.pak"));

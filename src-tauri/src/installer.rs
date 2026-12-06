@@ -698,32 +698,17 @@ mod tests {
         }
     }
 
-    /// 测试用发布目录：一个网页游戏（index.html）+ 24 MB 资源文件，版本 1.2.0，带启动参数。
-    fn releases(dir: &Path) -> PathBuf {
-        let build = dir.join("build");
-        std::fs::create_dir_all(build.join("data")).unwrap();
-        std::fs::write(build.join("index.html"), "<!doctype html><title>测试游戏</title><script src=game.js></script>").unwrap();
-        std::fs::write(build.join("game.js"), "console.log('ok')").unwrap();
-        let pak: Vec<u8> = (0..24u32 * 1024 * 1024).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        std::fs::write(build.join("data/world.pak"), pak).unwrap();
-        let file = dir.join("releases.json");
-        let config = serde_json::json!({
-            "test.game": { "source": "folder", "path": build, "version": "1.2.0", "exe": "index.html", "args": ["--no-update", "--lang=zh"] }
-        });
-        std::fs::write(&file, config.to_string()).unwrap();
-        file
-    }
-
-    /// 启动仓库中的 Node 服务端（随机端口，内存数据库，测试发布目录）。
-    fn server(rate: u64, releases: &Path) -> Server {
+    /// 启动仓库中的 Node 服务端（随机端口，内存数据库），再用开发者发布工具发布测试游戏 test-game：
+    /// 一个网页游戏（index.html）+ 24 MB 资源文件，版本 1.2.0，带启动参数。
+    fn server(rate: u64, dir: &Path) -> Server {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let data = dir.join("server-data");
         let mut child = Command::new("node")
             .arg(root.join("server/lobby-server.cjs"))
             .env("LAUNCHER_PORT", "0")
             .env("LAUNCHER_DB", ":memory:")
-            .env("LAUNCHER_DATA", releases.parent().unwrap().join("server-data"))
+            .env("LAUNCHER_DATA", &data)
             .env("LAUNCHER_PACKAGE_RATE", rate.to_string())
-            .env("LAUNCHER_RELEASES", releases)
             .stdout(Stdio::piped())
             .spawn()
             .expect("需要 Node 24 运行测试服务端");
@@ -735,13 +720,37 @@ mod tests {
             }
         };
         std::thread::spawn(move || for _ in lines {});
-        Server { child, url: format!("http://127.0.0.1:{port}") }
+        let server = Server { child, url: format!("http://127.0.0.1:{port}") };
+
+        let project = dir.join("project");
+        let build = project.join("build");
+        std::fs::create_dir_all(build.join("data")).unwrap();
+        std::fs::write(build.join("index.html"), "<!doctype html><title>测试游戏</title><script src=game.js></script>").unwrap();
+        std::fs::write(build.join("game.js"), "console.log('ok')").unwrap();
+        let pak: Vec<u8> = (0..24u32 * 1024 * 1024).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        std::fs::write(build.join("data/world.pak"), pak).unwrap();
+        let config = serde_json::json!({
+            "server": server.url, "game": "test-game", "build": "build", "exe": "index.html", "args": ["--no-update", "--lang=zh"]
+        });
+        std::fs::write(project.join("djm.json"), config.to_string()).unwrap();
+        let admin = Command::new("node").arg(root.join("server/admin.cjs")).args(["add-developer", "测试"]).env("LAUNCHER_DATA", &data).output().unwrap();
+        let token = String::from_utf8(admin.stdout).unwrap().lines().find_map(|l| l.strip_prefix("发布密钥：").map(str::to_string)).expect("发布密钥");
+        let publish = Command::new("node")
+            .arg(root.join("tools/djm-publish.cjs"))
+            .args(["release", "1.2.0"])
+            .current_dir(&project)
+            .env("DJM_TOKEN", token)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(publish.success(), "发布测试游戏失败");
+        server
     }
 
     fn manager(url: String, dir: &Path, events: Arc<Mutex<Vec<GameState>>>) -> Arc<GameManager> {
         let root = dir.join("games");
         GameManager::new(Options {
-            games: vec![GameSpec { id: "test.game".into(), released: true }, GameSpec { id: "test.soon".into(), released: false }],
+            games: vec![GameSpec { id: "test-game".into(), released: true }, GameSpec { id: "test-soon".into(), released: false }],
             registry_file: dir.join("installs.json"),
             server_url: Box::new(move || url.clone()),
             install_root: Box::new(move || root.clone()),
@@ -772,48 +781,48 @@ mod tests {
     #[tokio::test]
     async fn install_launch_repair_uninstall() {
         let dir = tempfile::tempdir().unwrap();
-        let server = server(0, &releases(dir.path()));
+        let server = server(0, dir.path());
         let games = manager(server.url.clone(), dir.path(), Default::default());
-        assert_eq!(games.snapshot()["test.game"].state, "none");
+        assert_eq!(games.snapshot()["test-game"].state, "none");
         games.check_updates().await;
-        assert_eq!(games.snapshot()["test.game"].latest_version.as_deref(), Some("1.2.0"));
+        assert_eq!(games.snapshot()["test-game"].latest_version.as_deref(), Some("1.2.0"));
 
-        let state = games.start("test.game", false).unwrap().await.unwrap();
+        let state = games.start("test-game", false).unwrap().await.unwrap();
         assert_eq!(state.state, "installed");
         assert_eq!(state.installed_version.as_deref(), Some("1.2.0"));
 
-        let target = games.launch_target("test.game").unwrap();
+        let target = games.launch_target("test-game").unwrap();
         assert!(target.web);
         assert_eq!(target.args, vec!["--no-update".to_string(), "--lang=zh".to_string()]);
         assert!(std::fs::read_to_string(target.dir.join("index.html")).unwrap().contains("测试游戏"));
 
         // 重新创建管理器：安装记录（含启动参数）可从磁盘恢复。
         let games = manager(server.url.clone(), dir.path(), Default::default());
-        assert_eq!(games.snapshot()["test.game"].state, "installed");
-        assert_eq!(games.launch_target("test.game").unwrap().args.len(), 2);
+        assert_eq!(games.snapshot()["test-game"].state, "installed");
+        assert_eq!(games.launch_target("test-game").unwrap().args.len(), 2);
 
         // 损坏一个文件后校验修复。
         std::fs::write(target.dir.join("game.js"), "broken").unwrap();
-        games.start("test.game", true).unwrap().await.unwrap();
+        games.start("test-game", true).unwrap().await.unwrap();
         assert_ne!(std::fs::read_to_string(target.dir.join("game.js")).unwrap(), "broken");
 
         // 游戏运行中生成的文件（存档、录像）不在清单中：卸载后保留，其余内容删除。
         std::fs::write(target.dir.join("profile.txt"), "player").unwrap();
         std::fs::create_dir_all(target.dir.join("replays")).unwrap();
         std::fs::write(target.dir.join("replays/1.glr"), "replay").unwrap();
-        games.uninstall("test.game").await.unwrap();
-        assert_eq!(games.snapshot()["test.game"].state, "none");
-        assert_eq!(games.snapshot()["test.game"].latest_version.as_deref(), Some("1.2.0"));
+        games.uninstall("test-game").await.unwrap();
+        assert_eq!(games.snapshot()["test-game"].state, "none");
+        assert_eq!(games.snapshot()["test-game"].latest_version.as_deref(), Some("1.2.0"));
         let mut left: Vec<String> = walk(&target.dir);
         left.sort();
         assert_eq!(left, vec!["profile.txt".to_string(), "replays/1.glr".to_string()]);
 
         // 重新安装后存档仍在；没有存档时卸载会删除整个目录。
-        games.start("test.game", false).unwrap().await.unwrap();
+        games.start("test-game", false).unwrap().await.unwrap();
         assert_eq!(std::fs::read_to_string(target.dir.join("profile.txt")).unwrap(), "player");
         std::fs::remove_file(target.dir.join("profile.txt")).unwrap();
         std::fs::remove_dir_all(target.dir.join("replays")).unwrap();
-        games.uninstall("test.game").await.unwrap();
+        games.uninstall("test-game").await.unwrap();
         assert!(!target.dir.exists());
     }
 
@@ -833,11 +842,11 @@ mod tests {
     #[tokio::test]
     async fn pause_and_resume() {
         let dir = tempfile::tempdir().unwrap();
-        let server = server(16 * 1024 * 1024, &releases(dir.path()));
+        let server = server(16 * 1024 * 1024, dir.path());
         let events: Arc<Mutex<Vec<GameState>>> = Default::default();
         let games = manager(server.url.clone(), dir.path(), events.clone());
 
-        let task = tokio::spawn(games.start("test.game", false).unwrap());
+        let task = tokio::spawn(games.start("test-game", false).unwrap());
         loop {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let done = events.lock().unwrap().last().and_then(|s| s.progress.clone()).map(|p| p.done).unwrap_or(0);
@@ -845,13 +854,13 @@ mod tests {
                 break;
             }
         }
-        games.pause("test.game");
+        games.pause("test-game");
         let paused = task.await.unwrap().unwrap();
         assert_eq!(paused.state, "paused");
         let paused_at = paused.progress.unwrap().done;
 
         events.lock().unwrap().clear();
-        let done = games.start("test.game", false).unwrap().await.unwrap();
+        let done = games.start("test-game", false).unwrap().await.unwrap();
         assert_eq!(done.state, "installed");
         let resumed_from = events
             .lock()
@@ -868,6 +877,6 @@ mod tests {
     async fn upcoming_game_cannot_install() {
         let dir = tempfile::tempdir().unwrap();
         let games = manager("http://127.0.0.1:9".into(), dir.path(), Default::default());
-        assert!(games.start("test.soon", false).is_err());
+        assert!(games.start("test-soon", false).is_err());
     }
 }

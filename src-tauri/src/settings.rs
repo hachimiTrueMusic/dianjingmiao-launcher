@@ -6,7 +6,6 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const APP_CONFIG: &str = include_str!("../../config/app.json");
-pub const CATALOG: &str = include_str!("../../shared/catalog.json");
 pub const SPEED_LIMITS_MB: [u64; 5] = [0, 1, 5, 10, 20];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -15,7 +14,6 @@ pub struct AppConfig {
     pub launcher_id: String,
     pub channel: String,
     pub region: String,
-    pub primary_game: String,
     pub server: ServerConfig,
 }
 
@@ -34,10 +32,8 @@ impl AppConfig {
             }
         }
         config.server.url = config.server.url.trim_end_matches('/').to_string();
-        for (name, value) in [("launcherId", &config.launcher_id), ("primaryGame", &config.primary_game)] {
-            if value.is_empty() {
-                return Err(format!("Missing or invalid app config field: {name}"));
-            }
+        if config.launcher_id.is_empty() {
+            return Err("Missing or invalid app config field: launcherId".to_string());
         }
         url::Url::parse(&config.server.url).map_err(|_| "Missing or invalid app config field: server.url".to_string())?;
         Ok(config)
@@ -52,13 +48,7 @@ pub struct GameInfo {
     pub status: String,
 }
 
-pub fn catalog() -> (Value, Vec<GameInfo>) {
-    let value: Value = serde_json::from_str(CATALOG).expect("catalog.json");
-    let games: Vec<GameInfo> = serde_json::from_value(value.clone()).expect("catalog.json");
-    (value, games)
-}
-
-/// 目录（随程序分发或来自服务端，已校验）中与客户端逻辑相关的字段。
+/// 目录（来自服务端，已校验）中与客户端逻辑相关的字段。
 pub fn games_info(catalog: &Value) -> Vec<GameInfo> {
     catalog.as_array().map(|list| list.iter().filter_map(|g| serde_json::from_value(g.clone()).ok()).collect()).unwrap_or_default()
 }
@@ -165,11 +155,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn app_config_and_catalog_are_valid() {
+    fn app_config_is_valid() {
         let config = AppConfig::load().unwrap();
         assert_eq!(config.launcher_id, "dianjingmiao-launcher");
-        let (_, games) = catalog();
-        assert!(games.iter().any(|game| game.id == config.primary_game));
     }
 
     #[test]
@@ -188,11 +176,11 @@ mod tests {
         assert!(!next.restore_after_game);
         assert_eq!(next.install_root, settings.install_root);
 
-        let next = next.patched(&json!({ "closeAction": "quit", "speedLimit": 5 * 1024 * 1024, "reserved": ["test.soon", 3], "notifyOnline": ["glorton"] }));
+        let next = next.patched(&json!({ "closeAction": "quit", "speedLimit": 5 * 1024 * 1024, "reserved": ["test.soon", 3], "notifyOnline": ["demo"] }));
         next.save(dir.path()).unwrap();
         let reloaded = Settings::load(dir.path());
         assert_eq!(reloaded, next);
         assert_eq!(reloaded.reserved, vec!["test.soon".to_string()]);
-        assert_eq!(reloaded.notify_online, vec!["glorton".to_string()]);
+        assert_eq!(reloaded.notify_online, vec!["demo".to_string()]);
     }
 }

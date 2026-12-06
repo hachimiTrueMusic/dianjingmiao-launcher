@@ -1,6 +1,6 @@
 {
   "name": "dianjingmiao-launcher",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "private": true,
   "description": "电警喵游戏启动器（Tauri 客户端 + Node 服务端）",
   "scripts": {

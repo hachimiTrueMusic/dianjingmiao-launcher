@@ -13,7 +13,14 @@ const { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync,
 const { join } = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
-const { safePath } = require('./packages.cjs');
+
+// 清单路径：相对、以 / 分隔、无 . 和 ..，且不能写入启动器的记录目录。
+function safePath(path) {
+  return typeof path === 'string' && path.length > 0 && path.length <= 512
+    && !path.startsWith('/') && !/[\\:\0]/.test(path)
+    && path.split('/').every((part) => part && part !== '.' && part !== '..')
+    && path.split('/')[0] !== '.launcher' && path !== 'config.ini';
+}
 
 const LIMITS = {
   fileBytes: 4 * 1024 ** 3,
@@ -62,7 +69,7 @@ function imageType(path) {
   return null;
 }
 
-function createDevStore({ dataDir, reservedIds = () => [] }) {
+function createDevStore({ dataDir }) {
   const root = join(dataDir, 'dev');
   const dirs = { games: join(root, 'games'), blobs: join(root, 'blobs'), tmp: join(root, 'tmp') };
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
@@ -129,7 +136,6 @@ function createDevStore({ dataDir, reservedIds = () => [] }) {
       return game;
     }
     if (!create) throw fail(404, '游戏不存在。');
-    if (reservedIds().includes(id)) throw fail(403, '这个游戏 ID 已被平台使用。');
     const owned = [...games.values()].filter((g) => g.owner === developer.name).length;
     if (owned >= (developer.maxGames ?? LIMITS.maxGames)) throw fail(403, `每位开发者最多发布 ${developer.maxGames ?? LIMITS.maxGames} 个游戏。`);
     return { id, owner: developer.name, createdAt: new Date().toISOString(), catalog: null, release: null };
@@ -381,7 +387,7 @@ function createDevStore({ dataDir, reservedIds = () => [] }) {
     }));
   }
 
-  // 启动器安装清单（与 packages.cjs 的格式一致），文件从 /blobs/<sha256> 下载。
+  // 启动器安装清单（spec/openapi.yaml 的 Manifest），文件从 /blobs/<sha256> 下载。
   function manifest(id) {
     const release = games.get(id)?.release;
     if (!release) return null;
@@ -397,4 +403,4 @@ function createDevStore({ dataDir, reservedIds = () => [] }) {
   };
 }
 
-module.exports = { createDevStore, compareVersions, LIMITS };
+module.exports = { createDevStore, compareVersions, safePath, LIMITS };

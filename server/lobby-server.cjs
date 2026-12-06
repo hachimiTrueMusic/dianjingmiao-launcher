@@ -14,8 +14,6 @@ const { Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { createLobby } = require('./lobby.cjs');
-const catalog = require('../shared/catalog.json');
-const { createPackageStore, loadReleases } = require('./packages.cjs');
 const { createLauncherUpdates } = require('./launcher-update.cjs');
 const { createDevStore } = require('./dev-store.cjs');
 const { createTickets } = require('./tickets.cjs');
@@ -174,7 +172,7 @@ function launcherOutdated(req, path, minVersion) {
   return launcherOnly && versionBelow(req.headers['x-djm-launcher'] ?? '0', minVersion);
 }
 
-function handleRequests(lobby, packages, { packageRate = 0, launcherUpdates = null, dev = null, live = null, games = () => catalog, minLauncherVersion = null } = {}) {
+function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, live = null, minLauncherVersion = null } = {}) {
   return async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (process.env.LAUNCHER_LOG) res.on('finish', () => console.log(`${req.method} ${req.url} ${res.statusCode}`));
@@ -182,18 +180,20 @@ function handleRequests(lobby, packages, { packageRate = 0, launcherUpdates = nu
       const path = new URL(req.url, 'http://127.0.0.1').pathname;
 
       if (path === '/v1/catalog' && req.method === 'GET') {
-        respond(res, 200, games());
+        respond(res, 200, dev.catalogEntries());
         return;
       }
 
-      if (path.startsWith('/v1/dev/') && dev) {
+      if (path.startsWith('/v1/dev/')) {
         await handleDev(req, res, path, dev, live);
         return;
       }
 
       const manifestMatch = /^\/v1\/games\/([^/]+)\/package$/.exec(path);
       if (manifestMatch && req.method === 'GET') {
-        respond(res, 200, await packages.manifest(decodeURIComponent(manifestMatch[1])));
+        const manifest = dev.manifest(decodeURIComponent(manifestMatch[1]));
+        if (manifest) respond(res, 200, manifest);
+        else respond(res, 404, { message: '该游戏暂未开放下载。' });
         return;
       }
 
@@ -222,17 +222,8 @@ function handleRequests(lobby, packages, { packageRate = 0, launcherUpdates = nu
         return;
       }
 
-      const fileMatch = /^\/packages\/([^/]+)\/([^/]+)\/(.+)$/.exec(path);
-      if (fileMatch && (req.method === 'GET' || req.method === 'HEAD')) {
-        const [id, version, path] = [fileMatch[1], fileMatch[2], fileMatch[3]].map(decodeURIComponent);
-        const file = packages.file(id, version, path);
-        if (!file) { respond(res, 404, { message: '安装包文件不存在。' }); return; }
-        await sendFile(req, res, file, packageRate);
-        return;
-      }
-
       const blobMatch = /^\/blobs\/([0-9a-f]{64})$/.exec(path);
-      if (blobMatch && dev && (req.method === 'GET' || req.method === 'HEAD')) {
+      if (blobMatch && (req.method === 'GET' || req.method === 'HEAD')) {
         const file = dev.blobFile(blobMatch[1]);
         if (!file) { respond(res, 404, { message: '安装包文件不存在。' }); return; }
         await sendFile(req, res, file, packageRate, { 'Cache-Control': IMMUTABLE });
@@ -240,18 +231,10 @@ function handleRequests(lobby, packages, { packageRate = 0, launcherUpdates = nu
       }
 
       const assetMatch = /^\/assets\/([^/]+)$/.exec(path);
-      if (assetMatch && dev && (req.method === 'GET' || req.method === 'HEAD')) {
+      if (assetMatch && (req.method === 'GET' || req.method === 'HEAD')) {
         const file = dev.assetFile(assetMatch[1]);
         if (!file) { respond(res, 404, { message: '图片不存在。' }); return; }
         await sendFile(req, res, file, 0, { 'Content-Type': IMAGE_TYPES[file.type], 'Cache-Control': IMMUTABLE });
-        return;
-      }
-
-      const mirrorMatch = /^\/mirror\/([^/]+)\/([0-9a-f]{64})$/.exec(path);
-      if (mirrorMatch && (req.method === 'GET' || req.method === 'HEAD')) {
-        const file = await packages.mirrorFile(decodeURIComponent(mirrorMatch[1]), mirrorMatch[2]);
-        if (!file) { respond(res, 404, { message: '安装包文件不存在。' }); return; }
-        await sendFile(req, res, file, packageRate, { 'Cache-Control': IMMUTABLE });
         return;
       }
 
@@ -285,27 +268,22 @@ function handleRequests(lobby, packages, { packageRate = 0, launcherUpdates = nu
 }
 
 // 启动服务并返回其地址；port 为 0 时由系统分配。
-// dataDir：开发者发布的数据与镜像缓存（默认 .data/）。tls：{ cert, key } 文件路径，给出时以 HTTPS 提供服务。
-// releases：发布配置文件路径（默认 server/releases.json），见 docs/接入指南.md。
+// dataDir：开发者发布的数据（默认 .data/）。tls：{ cert, key } 文件路径，给出时以 HTTPS 提供服务。
+// 所有游戏（包括平台自己的）都通过开发者发布上架，见 docs/开发者接入文档.md。
 // launcherUpdateDir：启动器更新目录（默认 server/launcher-update/），publicUrl：更新包下载地址使用的公开地址
 // （默认取请求的 Host），见 README「发布启动器新版本」。
 async function startServer({
-  database, host = '127.0.0.1', port = 0, packageRate = 0, releases = join(__dirname, 'releases.json'), fetch,
+  database, host = '127.0.0.1', port = 0, packageRate = 0,
   launcherUpdateDir = join(__dirname, 'launcher-update'), publicUrl,
   dataDir = join(__dirname, '..', '.data'), tls, minLauncherVersion = null,
 } = {}) {
-  const config = await loadReleases(releases);
-  let packages = null;
-  const dev = createDevStore({ dataDir, reservedIds: () => [...catalog.map((g) => g.id), ...packages.ids()] });
-  packages = await createPackageStore(config.releases, { base: config.base, fetch, mirrorDir: join(dataDir, 'mirror'), dev });
-  packages.warm();
-  const games = () => [...catalog, ...dev.catalogEntries()];
+  const dev = createDevStore({ dataDir });
   const launcherUpdates = createLauncherUpdates({ dir: launcherUpdateDir, publicUrl });
   const live = createLiveRooms();
   // 登录票据的签名私钥保存在数据目录（内存数据库的测试使用临时密钥）。
   const tickets = createTickets({ file: database === ':memory:' ? undefined : join(dataDir, 'ticket-key.pem') });
-  const { lobby, close } = openLobby(database, { catalog: games, tickets, liveRooms: live.list });
-  const handler = handleRequests(lobby, packages, { packageRate, launcherUpdates, dev, live, games, minLauncherVersion });
+  const { lobby, close } = openLobby(database, { catalog: dev.catalogEntries, tickets, liveRooms: live.list });
+  const handler = handleRequests(lobby, { packageRate, launcherUpdates, dev, live, minLauncherVersion });
   // HTTPS 同时提供 HTTP/2（启动器并行下载时复用一条连接）与 HTTP/1.1（发布工具、旧客户端）。
   // 流量窗口调大到 8 MB：默认 64 KB 在远距离连接上会把上传速度限制在每个往返 64 KB。
   const server = tls
@@ -341,7 +319,6 @@ if (require.main === module) {
     host: lan ? '0.0.0.0' : '127.0.0.1',
     port: Number(process.env.LAUNCHER_PORT ?? 4173),
     packageRate: Number(process.env.LAUNCHER_PACKAGE_RATE || 0),
-    releases: process.env.LAUNCHER_RELEASES || undefined,
     launcherUpdateDir: process.env.LAUNCHER_UPDATE_DIR || undefined,
     publicUrl: process.env.LAUNCHER_PUBLIC_URL || undefined,
     dataDir: process.env.LAUNCHER_DATA || undefined,

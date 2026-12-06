@@ -1,5 +1,5 @@
-//! 游戏目录：随程序分发一份（shared/catalog.json），启动后从服务端 /v1/catalog 获取最新目录（含开发者发布的游戏）。
-//! 最新目录与其中的图片缓存在 <数据目录>/catalog/，离线时使用上次的缓存。
+//! 游戏目录：启动后从服务端 /v1/catalog 获取（所有游戏都由开发者发布，程序不内置游戏）。
+//! 目录与其中的图片缓存在 <数据目录>/catalog/，离线时使用上次的缓存；第一次启动且离线时目录为空。
 //!
 //! 服务端目录里的图片地址形如 /assets/<sha256>.<webp|png|jpg>：下载后核对哈希，存为本地文件，
 //! 经自定义协议 djm-asset 交给界面（界面 CSP 只允许本地与该协议的图片）。
@@ -104,16 +104,11 @@ fn sanitize(input: &Value, image: &mut dyn FnMut(&str) -> Option<String>) -> Opt
         entry.insert("news".into(), Value::Object(news));
         out.push(Value::Object(entry));
     }
-    (!out.is_empty()).then(|| Value::Array(out))
+    Some(Value::Array(out))
 }
 
-/// 随程序分发的图片路径（games/<id>/<文件>）。
-fn bundled(path: &str) -> bool {
-    path.starts_with("games/") && !path.contains("..") && !path.contains(':') && !path.contains('\\')
-}
-
-/// 启动时使用的目录：上次缓存的服务端目录，没有则用随程序分发的目录。
-pub fn load(data_dir: &Path, builtin: &Value) -> Value {
+/// 启动时使用的目录：上次缓存的服务端目录，没有时为空。
+pub fn load(data_dir: &Path) -> Value {
     let cached = std::fs::read_to_string(dir(data_dir).join("catalog.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let base = asset_base();
     let assets = dir(data_dir).join("assets");
@@ -121,14 +116,11 @@ pub fn load(data_dir: &Path, builtin: &Value) -> Value {
         .and_then(|c| {
             // 缓存里的图片地址是本机格式；对应文件缺失时视为缓存无效。
             sanitize(&c, &mut |p| {
-                if bundled(p) {
-                    return Some(p.to_string());
-                }
                 let name = p.strip_prefix(&base)?;
                 (asset_name(name) && assets.join(name).is_file()).then(|| p.to_string())
             })
         })
-        .unwrap_or_else(|| builtin.clone())
+        .unwrap_or_else(|| json!([]))
 }
 
 /// 从服务端获取目录并缓存图片。返回新目录；与 current 相同或失败时返回 None。
@@ -179,13 +171,10 @@ pub async fn refresh(http: &reqwest::Client, server: &str, data_dir: &Path, curr
 
     let base = asset_base();
     let catalog = sanitize(&remote, &mut |p| {
-        if bundled(p) {
-            return Some(p.to_string());
-        }
         let name = p.strip_prefix("/assets/").filter(|n| asset_name(n) && assets.join(n).is_file())?;
         Some(format!("{base}{name}"))
     })
-    .ok_or("目录为空")?;
+    .ok_or("目录格式错误")?;
 
     // 删除不再使用的图片。
     if let Ok(entries) = std::fs::read_dir(&assets) {
@@ -233,12 +222,12 @@ mod tests {
     #[test]
     fn sanitize_keeps_only_safe_fields() {
         let input = json!([
-            { "id": "good", "name": "<b>好</b>", "artwork": "games/good/a.webp", "color": "red;x", "status": "released",
+            { "id": "good", "name": "<b>好</b>", "artwork": "/assets/a.webp", "color": "red;x", "status": "released",
               "banners": [{ "title": "t", "focus": "50%;background:url(x)" }], "news": { "公告": [{ "title": "n" }], "其他": [] }, "evil": 1 },
-            { "id": "Bad ID", "name": "x", "artwork": "games/x.webp" },
+            { "id": "Bad ID", "name": "x", "artwork": "/assets/x.webp" },
             { "id": "noart", "name": "x", "artwork": "../../secret" },
         ]);
-        let out = sanitize(&input, &mut |p| bundled(p).then(|| p.to_string())).unwrap();
+        let out = sanitize(&input, &mut |p| p.starts_with("/assets/").then(|| p.to_string())).unwrap();
         let games = out.as_array().unwrap();
         assert_eq!(games.len(), 1);
         let g = &games[0];
@@ -253,10 +242,10 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalog_survives_sanitize() {
-        let builtin: Value = serde_json::from_str(crate::settings::CATALOG).unwrap();
-        let out = sanitize(&builtin, &mut |p| bundled(p).then(|| p.to_string())).unwrap();
-        assert_eq!(out.as_array().unwrap().len(), builtin.as_array().unwrap().len());
-        assert_eq!(out[0]["banners"].as_array().unwrap().len(), builtin[0]["banners"].as_array().unwrap().len());
+    fn empty_catalog_is_valid() {
+        assert_eq!(sanitize(&json!([]), &mut |p| Some(p.to_string())), Some(json!([])));
+        assert_eq!(sanitize(&json!({}), &mut |p| Some(p.to_string())), None);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(dir.path()), json!([]));
     }
 }

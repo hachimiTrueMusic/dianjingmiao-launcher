@@ -3,7 +3,7 @@
 // 服务器管理命令（在服务器上以服务用户运行）：
 //   node server/admin.cjs add-developer <名称> [--max-games 50]   生成发布密钥（只显示这一次）
 //   node server/admin.cjs remove-developer <名称>                吊销发布密钥（已发布的游戏保留）
-//   node server/admin.cjs grant <名称> <游戏ID>                    允许该密钥为平台游戏上报房间（例如 glorton 的联机服务器）
+//   node server/admin.cjs grant <名称> <游戏ID>                    允许该密钥为别人发布的游戏上报房间（例如独立部署的联机服务器）
 //   node server/admin.cjs list                                   列出开发者与游戏
 // 数据目录取 LAUNCHER_DATA（默认 .data/），与服务端一致。
 const { existsSync, readdirSync, readFileSync } = require('node:fs');

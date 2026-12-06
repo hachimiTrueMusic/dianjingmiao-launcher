@@ -1,10 +1,9 @@
 # 电警喵启动器
 
 桌面游戏启动器：游戏库、下载 / 更新 / 校验修复 / 卸载、启动游戏、统一账号（游戏通过登录票据使用）、组队大厅（游戏服务器上报房间，一键加入）。
-目前接入的游戏：**疯狂小人大战**。外部开发者接入（发布、账号、组队大厅）见 [`docs/开发者接入文档.md`](docs/开发者接入文档.md)，平台自己的游戏接入见 [`docs/接入指南.md`](docs/接入指南.md)。
+启动器不内置任何游戏：所有游戏（包括平台自己的）都由开发者用发布密钥和 `djm-publish` 工具上架、发版，账号与组队大厅的接入方式也相同，见 [`docs/开发者接入文档.md`](docs/开发者接入文档.md)。
 
-**正式服务端**：`https://djm.pheobe.net:9443`（客户端默认连接它）。游戏联机流量由各游戏自己的服务器承载，下载都由启动器服务端提供：
-Glorton 的文件由服务端从游戏官方更新站点拉取一次后缓存转发（`releases.json` 中 `mirror: true`），开发者发布的游戏、商店图片、启动器更新都由服务端直接提供。
+**正式服务端**：`https://djm.pheobe.net:9443`（客户端默认连接它）。游戏、商店图片、启动器更新都由它提供下载；游戏的联机流量走各游戏自己的服务器。
 **仅支持 Windows 10/11 x64。** 客户端基于 Tauri 2（Rust 后台 + 系统自带的 WebView2），exe 约 6.6 MB，安装包约 2.8 MB。
 界面布局对齐主流游戏启动器：窄侧栏 + 全幅主视觉 + 活动横幅与资讯 + 右下角「开始游戏」+ 游戏选择墙 + 分栏设置弹窗。
 
@@ -29,9 +28,7 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 ```
 
 客户端连接的服务地址写在 `config/app.json`（`server.url`，编译进程序），也可用环境变量 `DJM_SERVER` 覆盖。
-深度链接参数：`--game=glorton`、`dianjingmiao://game/glorton`（已运行时由单实例转交给现有窗口）。
-
-服务端的 Glorton 发布源直接读取游戏官方更新站点，运行服务端的机器需要能访问该站点（地址见 `server/releases.json`）。
+深度链接参数：`--game=<游戏ID>`、`dianjingmiao://game/<游戏ID>`（已运行时由单实例转交给现有窗口）。
 
 ## 目录
 
@@ -43,14 +40,12 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 | `src-tauri/src/launcher_update.rs` | 启动器自更新（`tauri-plugin-updater`），更新地址由服务地址在运行时拼出 |
 | `src-tauri/capabilities/` | 权限：主窗口只开放自定义命令与拖动；游戏窗口没有任何权限 |
 | `ui/` | 启动器界面；`ui/bridge.js` 是界面调用后台的唯一入口 |
-| `server/` | 服务端（不随客户端分发）：统一账号与登录票据（`lobby.cjs`、`tickets.cjs`）、组队大厅与实时房间（`live-rooms.cjs`）、游戏目录、安装包清单与下载（支持 Range）、开发者发布（`dev-store.cjs`、`admin.cjs`）、启动器更新 |
+| `server/` | 服务端（不随客户端分发）：统一账号与登录票据（`lobby.cjs`、`tickets.cjs`）、组队大厅与实时房间（`live-rooms.cjs`）、开发者发布与游戏目录、安装包清单与下载（`dev-store.cjs`，支持 Range）、管理命令（`admin.cjs`）、启动器更新 |
 | `tools/djm-publish.cjs` | 开发者发布工具（单文件，线上地址 `/tools/djm-publish.cjs`） |
 | `deploy/` | 服务端的 systemd 单元 |
 | `server/launcher-update/` | 启动器更新目录：`latest.json` + 签名的安装包，由 `npm run release:launcher` 写入 |
 | `scripts/` | `dev.cjs`、`release-launcher.cjs`（发布启动器）、`set-launcher-version.cjs`（改版本号）、`minisign-verify.cjs`（校验更新签名） |
-| `server/releases.json` | 每个游戏的发布源（`folder` 发布目录 / `glorton-update` 游戏自带的签名更新站点）、启动程序与参数 |
-| `shared/catalog.json` | 游戏目录，客户端（编译时）与服务端共用；图片在 `ui/assets/games/<id>/` |
-| `docs/` | 开发者接入文档（对外，线上 /tools/guide.md）、平台游戏接入（维护者）、疯狂小人大战适配评估、玩家使用说明 |
+| `docs/` | 开发者接入文档（对外，线上 /tools/guide.md）、玩家使用说明 |
 | `spec/` | 服务端接口规范 `openapi.yaml` |
 | `docs/使用说明.md` | 给玩家的安装与更新说明 |
 
@@ -60,7 +55,7 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 |---|---|
 | 单实例 | `tauri-plugin-single-instance`，第二个实例把参数转交给已运行实例 |
 | 配置 | `config/app.json` 校验必需字段；每个游戏目录写入 `config.ini`（版本、程序名、参数） |
-| 安装清单 | `GET /v1/games/{id}/package` 驱动安装、更新、校验；清单来自发布目录、游戏自己的签名更新站点或开发者发布 |
+| 安装清单 | `GET /v1/games/{id}/package` 驱动安装、更新、校验；清单来自开发者发布的版本，文件按 SHA-256 内容寻址 |
 | 下载 | 逐文件下载 + SHA-256 比对，只下载变化文件；`.part` 断点续传、限速 |
 | 路径安全 | 安装、卸载、启动、读取游戏文件前均校验路径在安装目录内；只处理带 `.launcher` 记录的目录，卸载时保留游戏自己生成的文件 |
 | 启动游戏 | 原生程序用 `Command::spawn`（附带清单中的 `args`）；网页游戏在独立窗口经 `djm-game://` 协议只读本游戏目录；游戏退出后按设置弹回启动器 |
@@ -69,16 +64,16 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 
 - 调试版本支持 `DJM_DATA_DIR=<目录>` 使用独立数据目录。
 - `DJM_SCRIPT=<js 文件>`：界面加载后执行脚本，脚本可调用 `window.__TAURI__.core.invoke('debug_log', { message })` 输出到终端，用于自动化走查界面流程（仅调试版本）。
-- 服务端 `LAUNCHER_RELEASES=<文件>` 指定发布配置；`LAUNCHER_UPDATE_DIR=<目录>` 指定启动器更新目录；`LAUNCHER_PUBLIC_URL=<地址>` 指定更新包下载地址使用的公开地址（默认取请求的 Host，经反向代理时需要设置）；`LAUNCHER_LOG=1` 打印每个请求；`LAUNCHER_PACKAGE_RATE=<字节/秒>` 限制安装包下载速度（`npm run dev` 默认 6 MB/s，便于观察下载过程）。
+- 服务端 `LAUNCHER_DATA=<目录>` 指定数据目录（默认 `.data/`，本机测试游戏用 `node server/admin.cjs add-developer` 建密钥后用发布工具发布）；`LAUNCHER_UPDATE_DIR=<目录>` 指定启动器更新目录；`LAUNCHER_PUBLIC_URL=<地址>` 指定更新包下载地址使用的公开地址（默认取请求的 Host，经反向代理时需要设置）；`LAUNCHER_LOG=1` 打印每个请求；`LAUNCHER_PACKAGE_RATE=<字节/秒>` 限制安装包下载速度（`npm run dev` 默认 6 MB/s，便于观察下载过程）。
 
 ## 服务端部署
 
 ```bash
-DJM_DEPLOY_HOST=<ssh 主机> sh scripts/deploy-server.sh   # 跑服务端测试 → 上传 server/ shared/ tools/ deploy/ 到 /opt/djm → 重启 djm-server
+DJM_DEPLOY_HOST=<ssh 主机> sh scripts/deploy-server.sh   # 跑服务端测试 → 上传 server/ tools/ deploy/ 到 /opt/djm → 重启 djm-server
 ```
 
 服务器上以 systemd 运行（`deploy/djm-server.service`，系统用户 `djm`，Node 24 在 `/opt/node`）。数据目录 `/var/lib/djm`：
-`lobby.sqlite`（账号与招募）、`ticket-key.pem`（登录票据签名私钥，丢失后已发出的票据失效、游戏服务器需更新公钥）、`dev/`（开发者、游戏、文件）、`mirror/`（发布源缓存）、`launcher-update/`、`tls/`（证书与私钥）。
+`lobby.sqlite`（账号与招募）、`ticket-key.pem`（登录票据签名私钥，丢失后已发出的票据失效、游戏服务器需更新公钥）、`dev/`（开发者、游戏、文件）、`launcher-update/`、`tls/`（证书与私钥）。
 
 开发者管理（在服务器上，以 `djm` 用户、`LAUNCHER_DATA=/var/lib/djm` 运行）：
 
@@ -88,7 +83,7 @@ node server/admin.cjs list
 node server/admin.cjs remove-developer <名称>   # 吊销密钥
 ```
 
-游戏目录：客户端内置 `shared/catalog.json`，启动后从 `GET /v1/catalog` 取最新目录（内置游戏 + 开发者发布的游戏），连同图片缓存在
+游戏目录：客户端不内置游戏，启动后从 `GET /v1/catalog` 取目录（开发者发布的游戏），连同图片缓存在
 `%APPDATA%\com.dianjingmiao.launcher\catalog\`，离线时用缓存。目录内容来自第三方，客户端只保留界面用到的字段并逐项校验（`src-tauri/src/catalog.rs`）。
 
 ## 启动器自更新

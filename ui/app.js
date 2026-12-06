@@ -49,7 +49,7 @@ function esc(value = '') {
   return String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 const game = (id = state.selected) => state.catalog.find((item) => item.id === id);
-// 图片：随程序分发的路径（games/…）在 ./assets 下；开发者发布的图片由后台缓存后以完整地址给出。
+// 图片：开发者发布的图片由后台缓存后以完整地址（djm-asset 协议）给出。
 const asset = (path) => esc(/^[a-z][a-z0-9+.-]*:/.test(path) ? path : `./assets/${path}`);
 const art = (g) => asset(g.artwork);
 const thumb = (g) => asset(g.thumb ?? g.artwork);
@@ -100,6 +100,7 @@ async function copy(text) {
 // ---------- 背景 ----------
 function renderBackdrop() {
   const g = game();
+  if (!g) return;
   const current = el.backdrop.lastElementChild;
   if (current?.dataset.game === g.id) return;
   const img = new Image();
@@ -134,12 +135,18 @@ function renderSidebar() {
 
 function renderLogotype() {
   const g = game();
+  if (!g) { el.logotype.innerHTML = ''; return; }
   el.logotype.innerHTML = `<strong>${esc(g.name)}</strong><span><i></i>${esc(g.nameEn)}</span>`;
 }
 
 // ---------- 首页 ----------
 function renderHome(animate = false) {
   const g = game();
+  if (!g) {
+    // 目录还没有取到（第一次启动且离线），或服务端还没有游戏。
+    el.home.innerHTML = '<p class="empty">暂时没有游戏。正在获取游戏列表，请检查网络连接。</p>';
+    return;
+  }
   const tabs = newsTabs(g);
   const tab = tabs.includes(state.newsTab) ? state.newsTab : tabs[0];
   const items = (tab && g.news[tab]) ?? [];
@@ -175,7 +182,7 @@ function renderHome(animate = false) {
 function scheduleBanner() {
   clearInterval(bannerTimer);
   const g = game();
-  if (!state.autoplay || g.banners.length < 2 || state.view !== 'home') return;
+  if (!g || !state.autoplay || g.banners.length < 2 || state.view !== 'home') return;
   bannerTimer = setInterval(() => {
     state.banner = (state.banner + 1) % game().banners.length;
     const track = $('.banner-track', el.home);
@@ -200,6 +207,7 @@ function renderQuickLinks() {
 // ---------- 开始游戏区域 ----------
 function renderAction() {
   const g = game();
+  if (!g) { el.action.innerHTML = ''; return; }
   const s = state.games[g.id] ?? { state: 'none' };
   const running = state.running.has(g.id);
   const reserved = state.settings.reserved?.includes(g.id);
@@ -247,6 +255,7 @@ function renderAction() {
 // ---------- 游戏选择 ----------
 function renderPicker() {
   const g = game();
+  if (!g) { el.picker.innerHTML = '<p class="empty">还没有上架的游戏</p>'; return; }
   el.picker.innerHTML = `
     <p class="picker-desc">${esc(g.description)}</p>
     <div class="picker-row" role="listbox" aria-label="选择游戏">
@@ -300,6 +309,7 @@ function renderAll() {
 // ---------- 菜单 ----------
 function openMenu(anchor) {
   const g = game();
+  if (!g) return;
   const s = state.games[g.id] ?? {};
   const busy = ['downloading', 'verifying'].includes(s.state);
   const installed = !!s.installedVersion;
@@ -416,7 +426,7 @@ function settingsModal(m) {
       <p class="group-label">游戏</p>
       <div class="group">
         <div class="row"><span>检查所有已安装游戏的更新</span><button type="button" class="btn" data-action="check-updates">检查更新</button></div>
-        <div class="row"><span>校验当前游戏「${esc(game().name)}」的文件完整性</span><button type="button" class="btn" data-action="repair" ${state.games[state.selected]?.installedVersion ? '' : 'disabled'}>校验修复</button></div>
+        <div class="row"><span>校验当前游戏「${esc(game()?.name ?? '—')}」的文件完整性</span><button type="button" class="btn" data-action="repair" ${state.games[state.selected]?.installedVersion ? '' : 'disabled'}>校验修复</button></div>
       </div>
       <p class="group-label">启动器</p>
       <div class="group">
@@ -558,7 +568,7 @@ function roomModal(m) {
 }
 
 function highlightsModal() {
-  const g = game();
+  const g = game() ?? { name: '', id: '' };
   const s = state.games[g.id] ?? {};
   return {
     compact: true,
@@ -774,7 +784,7 @@ const actions = {
   highlights: () => openModal({ type: 'highlights' }),
   autoplay: () => { state.autoplay = !state.autoplay; renderHome(); },
   lobby: () => {
-    const filter = game().status === 'released' || state.lobby.rooms.get(state.selected)?.length ? state.selected : 'all';
+    const filter = game()?.status === 'released' || state.lobby.rooms.get(state.selected)?.length ? state.selected : 'all';
     openModal({ type: 'lobby', filter });
     refreshLobby();
   },
@@ -1011,11 +1021,11 @@ api.onLauncherUpdateProgress((downloaded, total) => {
 });
 // 服务端目录更新后重新渲染（新游戏的安装状态一并取回）。界面尚未初始化时，初始化会直接取到新目录。
 api.onCatalog(async () => {
-  if (!state.catalog.length) return;
+  if (!state.ready) return;
   const next = await api.state();
   state.catalog = next.catalog;
   state.games = next.games;
-  if (!game(state.selected)) state.selected = game(next.appConfig.primaryGame) ? next.appConfig.primaryGame : state.catalog[0].id;
+  if (!game(state.selected)) state.selected = state.catalog[0]?.id;
   renderAll();
   refreshLobby();
 });
@@ -1041,7 +1051,8 @@ fitToWindow();
   state.games = info.games;
   state.settings = info.settings;
   state.running = new Set(info.running);
-  state.selected = game(info.settings.selectedGame) ? info.settings.selectedGame : info.appConfig.primaryGame;
+  state.selected = game(info.settings.selectedGame) ? info.settings.selectedGame : state.catalog[0]?.id;
+  state.ready = true;
   document.body.classList.toggle('mac', info.platform === 'darwin');
   renderAll();
   el.home.classList.add('entering');
