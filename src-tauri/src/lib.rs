@@ -1,0 +1,875 @@
+//! 电警喵启动器客户端：单实例、窗口与托盘、游戏安装与启动、组队大厅代理。
+
+mod catalog;
+mod installer;
+mod launcher_update;
+mod settings;
+
+use installer::{Event, GameManager, GameSpec, GameState};
+use launcher_update::LauncherUpdate;
+use serde::Serialize;
+use serde_json::{json, Value};
+use settings::{AppConfig, GameInfo, Settings};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::http::{header, Response, StatusCode};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+
+const GAME_SCHEME: &str = "djm-game";
+const KEYRING_SERVICE: &str = "com.dianjingmiao.launcher";
+const KEYRING_USER: &str = "login-secret";
+
+// ---------- 状态 ----------
+
+struct AppState {
+    config: AppConfig,
+    catalog: Mutex<Value>,
+    games_info: Mutex<Vec<GameInfo>>,
+    data_dir: PathBuf,
+    settings: Mutex<Settings>,
+    games: Arc<GameManager>,
+    secret: Mutex<String>,
+    running: Mutex<HashSet<String>>,
+    pending_link: Mutex<Option<Value>>,
+    tray: Mutex<Option<TrayIcon>>,
+    notified: Mutex<HashSet<String>>,
+    /// 玩家上线提醒：游戏 ID → (已知的最近上线时间, 上次提醒时刻)。
+    online_seen: Mutex<HashMap<String, (String, Option<std::time::Instant>)>>,
+    quitting: AtomicBool,
+    http: reqwest::Client,
+    launcher_update: LauncherUpdate,
+    last_refresh: Mutex<Option<std::time::Instant>>,
+}
+
+impl AppState {
+    fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    fn game_name(&self, game_id: &str) -> String {
+        self.games_info.lock().unwrap().iter().find(|g| g.id == game_id).map(|g| g.name.clone()).unwrap_or_else(|| game_id.into())
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CmdError {
+    message: String,
+    status: Option<u16>,
+}
+
+impl From<String> for CmdError {
+    fn from(message: String) -> Self {
+        CmdError { message, status: None }
+    }
+}
+
+impl From<&str> for CmdError {
+    fn from(message: &str) -> Self {
+        CmdError { message: message.into(), status: None }
+    }
+}
+
+type CmdResult<T> = Result<T, CmdError>;
+
+// ---------- 登录口令：Windows 凭据管理器 ----------
+
+fn keyring_entry() -> Option<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()
+}
+
+fn load_secret() -> String {
+    keyring_entry().and_then(|entry| entry.get_password().ok()).unwrap_or_default()
+}
+
+/// 凭据存储不可用时只保留在内存中，不写明文文件。
+fn store_secret(state: &AppState, secret: &str) {
+    *state.secret.lock().unwrap() = secret.to_string();
+    if let Some(entry) = keyring_entry() {
+        let _ = if secret.is_empty() { entry.delete_credential() } else { entry.set_password(secret) };
+    }
+}
+
+// ---------- 深度链接：--game=<id>、dianjingmiao://game/<id>、dianjingmiao://join/<id>/<房间>、dianjingmiao://lobby ----------
+
+/// 房间号：字母、数字、_ 和 -，最多 64 个字符（与服务端 live-rooms.cjs 一致）。
+fn valid_room(room: &str) -> bool {
+    !room.is_empty() && room.len() <= 64 && room.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn parse_link(args: &[String]) -> Option<Value> {
+    for arg in args {
+        if let Some(id) = arg.strip_prefix("--game=") {
+            return Some(json!({ "gameId": id }));
+        }
+        if let Some(rest) = arg.strip_prefix("dianjingmiao://") {
+            if let Some(id) = rest.strip_prefix("game/") {
+                return Some(json!({ "gameId": id.trim_end_matches('/') }));
+            }
+            if let Some((id, room)) = rest.strip_prefix("join/").and_then(|r| r.trim_end_matches('/').split_once('/')) {
+                if valid_room(room) {
+                    return Some(json!({ "gameId": id, "join": room }));
+                }
+            }
+            if rest.starts_with("lobby") {
+                return Some(json!({ "view": "lobby" }));
+            }
+        }
+    }
+    None
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    // 从托盘重新打开时顺便检查游戏目录和游戏更新（距上次超过 1 分钟才检查）。
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move { refresh_all(&handle, Duration::from_secs(60)).await });
+}
+
+fn ensure_tray(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<AppState>();
+    let mut tray = state.tray.lock().unwrap();
+    if tray.is_some() {
+        return Ok(());
+    }
+    let show = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出启动器", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main").tooltip("电警喵启动器").menu(&menu).show_menu_on_left_click(false);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let icon = builder
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main(app),
+            "quit" => {
+                app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    *tray = Some(icon);
+    Ok(())
+}
+
+/// 关闭主窗口：按设置最小化到托盘或退出。
+fn close_main(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.settings().close_action == "tray" && !state.quitting.load(Ordering::SeqCst) {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        let _ = ensure_tray(app);
+    } else {
+        state.quitting.store(true, Ordering::SeqCst);
+        app.exit(0);
+    }
+}
+
+fn notify(app: &AppHandle, body: String) {
+    if cfg!(debug_assertions) {
+        println!("[notify] {body}");
+    }
+    let _ = app.notification().builder().title("电警喵启动器").body(body).show();
+}
+
+fn main_focused(app: &AppHandle) -> bool {
+    app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+}
+
+// ---------- 游戏事件 ----------
+
+fn on_game_event(app: &AppHandle, event: Event) {
+    let state = app.state::<AppState>();
+    match event {
+        Event::State(game_id, game) => {
+            let _ = app.emit("game-state", (&game_id, &game));
+            if game.state != "update" {
+                return;
+            }
+            let settings = state.settings();
+            let running = state.running.lock().unwrap().contains(&game_id);
+            if settings.silent_update && !running {
+                if let Ok(task) = state.games.start(&game_id, false) {
+                    tauri::async_runtime::spawn(task);
+                }
+                return;
+            }
+            let key = format!("{game_id}@{}", game.latest_version.clone().unwrap_or_default());
+            if settings.notify_update && state.notified.lock().unwrap().insert(key) {
+                notify(app, format!("「{}」有新版本 {} 可以更新", state.game_name(&game_id), game.latest_version.unwrap_or_default()));
+            }
+        }
+        Event::Finished { game_id, repaired, updated } => {
+            if !state.settings().notify_download || main_focused(app) {
+                return;
+            }
+            let name = state.game_name(&game_id);
+            notify(app, match (repaired, updated) {
+                (Some(_), _) => format!("「{name}」校验完成"),
+                (None, true) => format!("「{name}」更新完成，可以开始游戏了"),
+                (None, false) => format!("「{name}」安装完成，可以开始游戏了"),
+            });
+        }
+    }
+}
+
+fn game_ended(app: &AppHandle, game_id: &str) {
+    let state = app.state::<AppState>();
+    if !state.running.lock().unwrap().remove(game_id) {
+        return;
+    }
+    let _ = app.emit("game-running", (game_id, false));
+    report_presence(app);
+    if state.settings().restore_after_game {
+        show_main(app);
+    }
+}
+
+// ---------- 在线状态与玩家上线提醒 ----------
+
+/// 同一个游戏两次「有玩家上线」提醒的最短间隔。
+const ONLINE_NOTIFY_GAP: Duration = Duration::from_secs(600);
+
+/// 向服务端上报正在运行的游戏（空列表表示下线），其他玩家据此看到在线人数。
+fn report_presence(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = handle.state::<AppState>();
+        if state.secret.lock().unwrap().is_empty() {
+            return;
+        }
+        let games: Vec<String> = state.running.lock().unwrap().iter().cloned().collect();
+        let _ = lobby_request(&state, "PUT", "/v1/me/presence", Some(json!({ "games": games })), None).await;
+    });
+}
+
+/// 读取各游戏的在线人数交给界面；订阅了提醒的游戏有其他玩家新上线时发系统通知（自己正在玩的游戏不提醒）。
+async fn poll_online(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(Value::Array(list)) = lobby_request(&state, "GET", "/v1/game-status", None, None).await else { return };
+    let _ = app.emit("game-status", json!({ "games": &list }));
+    let subscribed = state.settings().notify_online;
+    let running = state.running.lock().unwrap().clone();
+    let mut alerts = Vec::new();
+    {
+        let mut seen = state.online_seen.lock().unwrap();
+        seen.retain(|game_id, _| subscribed.contains(game_id));
+        for item in &list {
+            let Some(game_id) = item.get("gameId").and_then(Value::as_str) else { continue };
+            if !subscribed.iter().any(|id| id == game_id) {
+                continue;
+            }
+            let last = item.get("lastOnlineAt").and_then(Value::as_str).unwrap_or("").to_string();
+            let online = item.get("online").and_then(Value::as_u64).unwrap_or(0);
+            match seen.get_mut(game_id) {
+                // 第一次读到只记下当前状态，不提醒。
+                None => {
+                    seen.insert(game_id.to_string(), (last, None));
+                }
+                Some((known, notified_at)) => {
+                    // 时间都是服务端生成的同格式 ISO 字符串，可以直接比较。
+                    if last.is_empty() || last <= *known {
+                        continue;
+                    }
+                    *known = last;
+                    if running.contains(game_id) || notified_at.is_some_and(|t| t.elapsed() < ONLINE_NOTIFY_GAP) {
+                        continue;
+                    }
+                    *notified_at = Some(std::time::Instant::now());
+                    alerts.push((game_id.to_string(), online));
+                }
+            }
+        }
+    }
+    for (game_id, online) in alerts {
+        notify(app, format!("有玩家上线了「{}」，当前 {online} 人在线", state.game_name(&game_id)));
+    }
+}
+
+/// 网页游戏的文件经自定义协议提供：djm-game://localhost/<gameId>/<相对路径>，
+/// 只能读取该游戏安装目录内的文件。
+fn game_url(game_id: &str, file: &str) -> url::Url {
+    // Windows（WebView2）上自定义协议以 http://<scheme>.localhost 访问；其他平台仅用于开发测试。
+    let base = if cfg!(windows) { format!("http://{GAME_SCHEME}.localhost/") } else { format!("{GAME_SCHEME}://localhost/") };
+    let mut url = url::Url::parse(&base).unwrap();
+    url.path_segments_mut().unwrap().push(game_id).extend(file.split('/'));
+    url
+}
+
+fn serve_game_file(app: &AppHandle, path: &str) -> Response<Vec<u8>> {
+    let not_found = || Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new()).unwrap();
+    let decoded: Vec<String> = path.trim_start_matches('/').split('/').map(percent_decode).collect();
+    let Some((game_id, rest)) = decoded.split_first() else { return not_found() };
+    let Some(dir) = app.state::<AppState>().games.installed_dir(game_id) else { return not_found() };
+    let mut file = dir.clone();
+    for part in rest {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', '\0']) || part.starts_with(".launcher") {
+            return not_found();
+        }
+        file.push(part);
+    }
+    if !installer::is_inside(&dir, &file) {
+        return not_found();
+    }
+    let Ok(bytes) = std::fs::read(&file) else { return not_found() };
+    let mime = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "webp" => "image/webp",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    Response::builder().header(header::CONTENT_TYPE, mime).header("X-Content-Type-Options", "nosniff").body(bytes).unwrap()
+}
+
+fn percent_decode(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(value) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------- 命令 ----------
+
+#[tauri::command]
+fn get_state(app: AppHandle, state: State<'_, AppState>) -> Value {
+    let running: Vec<String> = state.running.lock().unwrap().iter().cloned().collect();
+    json!({
+        "catalog": *state.catalog.lock().unwrap(),
+        "appConfig": { "launcherId": state.config.launcher_id, "channel": state.config.channel, "primaryGame": state.config.primary_game },
+        "version": app.package_info().version.to_string(),
+        "platform": std::env::consts::OS,
+        "settings": state.settings(),
+        "games": state.games.snapshot(),
+        "running": running,
+        "server": state.config.server.url,
+        "signedIn": !state.secret.lock().unwrap().is_empty(),
+        "pendingLink": state.pending_link.lock().unwrap().take(),
+    })
+}
+
+#[tauri::command]
+fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: Value) -> CmdResult<Settings> {
+    let next = state.settings().patched(&patch);
+    next.save(&state.data_dir)?;
+    // 开机自启只对安装后的正式程序生效，开发运行时不写入系统登录项。
+    if patch.get("autoStart").is_some() && !cfg!(debug_assertions) {
+        let launcher = app.autolaunch();
+        let _ = if next.auto_start { launcher.enable() } else { launcher.disable() };
+    }
+    *state.settings.lock().unwrap() = next.clone();
+    Ok(next)
+}
+
+#[tauri::command]
+async fn choose_install_root(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Settings> {
+    let current = state.settings().install_root;
+    let picked = app.dialog().file().set_title("选择游戏安装目录").set_directory(&current).blocking_pick_folder();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(state.settings()) };
+    update_settings(app.clone(), state, json!({ "installRoot": path.to_string_lossy() }))
+}
+
+#[tauri::command]
+fn open_data_folder(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    app.opener().open_path(state.data_dir.to_string_lossy(), None::<&str>).map_err(|e| CmdError::from(e.to_string()))
+}
+
+#[tauri::command]
+fn game_install(state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
+    let task = state.games.start(&game_id, false)?;
+    tauri::async_runtime::spawn(task);
+    Ok(())
+}
+
+#[tauri::command]
+fn game_repair(state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("请先退出游戏。".into());
+    }
+    let task = state.games.start(&game_id, true)?;
+    tauri::async_runtime::spawn(task);
+    Ok(())
+}
+
+#[tauri::command]
+fn game_pause(state: State<'_, AppState>, game_id: String) {
+    state.games.pause(&game_id);
+}
+
+#[tauri::command]
+async fn game_uninstall(state: State<'_, AppState>, game_id: String) -> CmdResult<GameState> {
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("请先退出游戏。".into());
+    }
+    Ok(state.games.uninstall(&game_id).await?)
+}
+
+#[tauri::command]
+async fn game_check_updates(state: State<'_, AppState>) -> CmdResult<HashMap<String, GameState>> {
+    state.games.check_updates().await;
+    Ok(state.games.snapshot())
+}
+
+#[tauri::command]
+fn game_open_folder(app: AppHandle, state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
+    let dir = state.games.snapshot().get(&game_id).and_then(|s| s.path.clone()).unwrap_or_else(|| state.settings().install_root);
+    std::fs::create_dir_all(&dir).map_err(|e| CmdError::from(e.to_string()))?;
+    app.opener().open_path(dir, None::<&str>).map_err(|e| CmdError::from(e.to_string()))
+}
+
+/// 交给游戏的账号与房间信息（见 docs/开发者接入文档.md「四、五」）：
+/// DJM_TICKET 登录票据、DJM_PLAYER_ID 玩家 ID、DJM_NICKNAME 昵称、DJM_JOIN 要加入的房间、DJM_SERVER 启动器服务地址。
+/// 未登录或服务不可用时只给 DJM_SERVER（和 DJM_JOIN），游戏应能以游客身份继续。
+async fn launch_env(state: &AppState, game_id: &str, join: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut env = vec![("DJM_SERVER", state.config.server.url.clone()), ("DJM_LAUNCHER", "1".to_string())];
+    if let Some(room) = join {
+        env.push(("DJM_JOIN", room.to_string()));
+    }
+    if state.secret.lock().unwrap().is_empty() {
+        return env;
+    }
+    let path = format!("/v1/games/{}/tickets", game_id);
+    let request = lobby_request(state, "POST", &path, None, None);
+    if let Ok(Ok(issued)) = tokio::time::timeout(Duration::from_secs(5), request).await {
+        for (key, field) in [("DJM_TICKET", "ticket"), ("DJM_PLAYER_ID", "playerId"), ("DJM_NICKNAME", "nickname")] {
+            if let Some(value) = issued.get(field).and_then(Value::as_str) {
+                env.push((key, value.to_string()));
+            }
+        }
+    }
+    env
+}
+
+/// 启动游戏，join 为要加入的房间号。网页游戏在独立、无任何权限的窗口中运行，账号信息以网址参数传入。
+#[tauri::command]
+async fn game_launch(app: AppHandle, state: State<'_, AppState>, game_id: String, join: Option<String>) -> CmdResult<()> {
+    if join.as_deref().is_some_and(|room| !valid_room(room)) {
+        return Err("房间号无效。".into());
+    }
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("游戏正在运行。".into());
+    }
+    let target = state.games.launch_target(&game_id)?;
+    let env = launch_env(&state, &game_id, join.as_deref()).await;
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("游戏正在运行。".into());
+    }
+    if target.web {
+        let label = format!("game-{}", game_id.replace(|c: char| !c.is_ascii_alphanumeric(), "-"));
+        let file = target.exe.strip_prefix(&target.dir).map_err(|_| "游戏程序路径无效。")?.to_string_lossy().replace('\\', "/");
+        let mut url = game_url(&game_id, &file);
+        url.query_pairs_mut().extend_pairs(env.iter().map(|(k, v)| (k.to_ascii_lowercase(), v)));
+        let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::CustomProtocol(url))
+            .title(state.game_name(&game_id))
+            .inner_size(1280.0, 720.0)
+            .center()
+            .build()
+            .map_err(|e| CmdError::from(format!("无法启动游戏：{e}")))?;
+        let handle = app.clone();
+        let id = game_id.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                game_ended(&handle, &id);
+            }
+        });
+        state.running.lock().unwrap().insert(game_id.clone());
+        report_presence(&app);
+    } else {
+        let mut child = std::process::Command::new(&target.exe)
+            .args(&target.args)
+            .envs(env)
+            .current_dir(&target.dir)
+            .spawn()
+            .map_err(|e| CmdError::from(format!("无法启动游戏：{e}")))?;
+        state.running.lock().unwrap().insert(game_id.clone());
+        report_presence(&app);
+        let handle = app.clone();
+        let id = game_id.clone();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            game_ended(&handle, &id);
+        });
+    }
+    let _ = app.emit("game-running", (&game_id, true));
+    if state.settings().restore_after_game {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+    }
+    Ok(())
+}
+
+/// 组队大厅代理：附加登录口令，界面只能访问 /v1/ 下的接口。
+async fn lobby_request(state: &AppState, method: &str, path: &str, body: Option<Value>, secret: Option<String>) -> CmdResult<Value> {
+    let method = match method {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "DELETE" => reqwest::Method::DELETE,
+        _ => return Err("无效的请求。".into()),
+    };
+    let valid = path.starts_with("/v1/") && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-%".contains(c)) && !path.contains("..");
+    if !valid {
+        return Err("无效的请求。".into());
+    }
+    let secret = secret.unwrap_or_else(|| state.secret.lock().unwrap().clone());
+    let mut request = state
+        .http
+        .request(method, format!("{}{}", state.config.server.url, path))
+        .header("X-DJM-Launcher", env!("CARGO_PKG_VERSION"))
+        .timeout(Duration::from_secs(8));
+    if !secret.is_empty() {
+        request = request.bearer_auth(secret);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.map_err(|_| CmdError { message: "无法连接启动器服务。".into(), status: Some(0) })?;
+    let status = response.status();
+    let data: Value = if status == reqwest::StatusCode::NO_CONTENT { Value::Null } else { response.json().await.unwrap_or(Value::Null) };
+    if !status.is_success() {
+        let message = data.get("message").and_then(Value::as_str).unwrap_or("请求失败。").to_string();
+        return Err(CmdError { message, status: Some(status.as_u16()) });
+    }
+    Ok(data)
+}
+
+#[tauri::command]
+async fn lobby(state: State<'_, AppState>, method: String, path: String, body: Option<Value>) -> CmdResult<Value> {
+    lobby_request(&state, &method, &path, body, None).await
+}
+
+#[tauri::command]
+async fn account_create(state: State<'_, AppState>) -> CmdResult<Value> {
+    let mut created = lobby_request(&state, "POST", "/v1/accounts", None, Some(String::new())).await?;
+    let secret = created.get("loginSecret").and_then(Value::as_str).ok_or("服务返回的账号信息无效。")?.to_string();
+    store_secret(&state, &secret);
+    if let Some(fields) = created.as_object_mut() {
+        fields.remove("loginSecret");
+    }
+    Ok(created)
+}
+
+#[tauri::command]
+async fn account_login(state: State<'_, AppState>, secret: String) -> CmdResult<Value> {
+    let secret = secret.trim().to_string();
+    let me = lobby_request(&state, "GET", "/v1/me", None, Some(secret.clone())).await?;
+    store_secret(&state, &secret);
+    Ok(me)
+}
+
+#[tauri::command]
+async fn account_me(state: State<'_, AppState>) -> CmdResult<Value> {
+    if state.secret.lock().unwrap().is_empty() {
+        return Ok(Value::Null);
+    }
+    match lobby_request(&state, "GET", "/v1/me", None, None).await {
+        Err(CmdError { status: Some(401), .. }) => {
+            store_secret(&state, "");
+            Ok(Value::Null)
+        }
+        other => other,
+    }
+}
+
+#[tauri::command]
+fn account_secret(state: State<'_, AppState>) -> String {
+    state.secret.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn account_logout(state: State<'_, AppState>) {
+    store_secret(&state, "");
+}
+
+#[tauri::command]
+fn window_minimize(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
+    }
+}
+
+#[tauri::command]
+fn window_close(app: AppHandle) {
+    close_main(&app);
+}
+
+// ---------- 启动器自更新 ----------
+
+/// 检查启动器更新：有新版本时返回 { version, currentVersion, notes, date, portable }，否则返回 null。
+#[tauri::command]
+async fn launcher_check_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<Value>> {
+    Ok(state.launcher_update.check(&app, &state.config.server.url).await?)
+}
+
+/// 下载并安装启动器更新。游戏下载中或运行中时拒绝，避免中断。成功时启动器会退出并由安装程序重新启动。
+#[tauri::command]
+async fn launcher_install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    if !state.running.lock().unwrap().is_empty() {
+        return Err("请先退出游戏再更新启动器。".into());
+    }
+    if state.games.snapshot().values().any(|game| matches!(game.state, "downloading" | "verifying")) {
+        return Err("请等待游戏下载完成后再更新启动器。".into());
+    }
+    let handle = app.clone();
+    let before_exit = move || handle.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+    Ok(state.launcher_update.install(&app, before_exit).await?)
+}
+
+/// 开发调试：界面自动化脚本的输出（仅调试版本打印）。
+#[tauri::command]
+fn debug_log(message: String) {
+    if cfg!(debug_assertions) {
+        println!("[ui] {message}");
+    }
+}
+
+// ---------- 启动 ----------
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let config = AppConfig::load()?;
+    let data_dir = match std::env::var_os("DJM_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => app.path().app_data_dir()?,
+    };
+    std::fs::create_dir_all(&data_dir)?;
+    let settings = Settings::load(&data_dir);
+    let catalog = catalog::load(&data_dir, &settings::catalog().0);
+    let games_info = settings::games_info(&catalog);
+
+    let handle = app.handle().clone();
+    let url = config.server.url.clone();
+    let games = GameManager::new(installer::Options {
+        games: game_specs(&games_info),
+        registry_file: data_dir.join("installs.json"),
+        server_url: Box::new(move || url.clone()),
+        install_root: {
+            let handle = handle.clone();
+            Box::new(move || PathBuf::from(handle.state::<AppState>().settings().install_root))
+        },
+        speed_limit: {
+            let handle = handle.clone();
+            Box::new(move || handle.state::<AppState>().settings().speed_limit)
+        },
+        emit: {
+            let handle = handle.clone();
+            Box::new(move |event| on_game_event(&handle, event))
+        },
+    });
+
+    let args: Vec<String> = std::env::args().collect();
+    app.manage(AppState {
+        config,
+        catalog: Mutex::new(catalog),
+        games_info: Mutex::new(games_info),
+        data_dir,
+        settings: Mutex::new(settings),
+        games: games.clone(),
+        secret: Mutex::new(load_secret()),
+        running: Mutex::new(HashSet::new()),
+        pending_link: Mutex::new(parse_link(&args)),
+        tray: Mutex::new(None),
+        notified: Mutex::new(HashSet::new()),
+        online_seen: Mutex::new(HashMap::new()),
+        quitting: AtomicBool::new(false),
+        http: reqwest::Client::new(),
+        launcher_update: LauncherUpdate::default(),
+        last_refresh: Mutex::new(None),
+    });
+
+    let main = app.get_webview_window("main").ok_or("main window")?;
+    let handle = app.handle().clone();
+    main.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            close_main(&handle);
+        }
+    });
+    main.show()?;
+
+    // 开发调试：DJM_SCRIPT=<脚本文件> 在界面加载后执行，用于自动化验证（仅调试版本）。
+    if cfg!(debug_assertions) {
+        if let Some(script) = std::env::var_os("DJM_SCRIPT").and_then(|path| std::fs::read_to_string(path).ok()) {
+            let window = main.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2500));
+                let _ = window.eval(&script);
+            });
+        }
+    }
+
+    let handle = app.handle().clone();
+    // 启动时检查一次，之后每 10 分钟检查一次：启动器常驻托盘，开发者新发布的游戏和版本也能及时出现。
+    tauri::async_runtime::spawn(async move {
+        loop {
+            refresh_all(&handle, Duration::ZERO).await;
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
+    // 每分钟：游戏运行中续报在线状态（服务端 150 秒未收到视为下线），并刷新在线人数与上线提醒。
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if !handle.state::<AppState>().running.lock().unwrap().is_empty() {
+                report_presence(&handle);
+            }
+            poll_online(&handle).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
+    Ok(())
+}
+
+/// 刷新游戏目录并检查各游戏的新版本；距上次刷新不足 min_interval 时跳过。
+async fn refresh_all(app: &AppHandle, min_interval: Duration) {
+    let state = app.state::<AppState>();
+    {
+        let mut last = state.last_refresh.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < min_interval) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    refresh_catalog(app).await;
+    state.games.check_updates().await;
+}
+
+fn game_specs(games: &[GameInfo]) -> Vec<GameSpec> {
+    games.iter().map(|g| GameSpec { id: g.id.clone(), released: g.status == "released" }).collect()
+}
+
+/// 从服务端更新游戏目录（开发者发布的游戏、公告与图片）；有变化时通知界面。离线时继续使用缓存。
+async fn refresh_catalog(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let current = state.catalog.lock().unwrap().clone();
+    match catalog::refresh(&state.http, &state.config.server.url, &state.data_dir, &current).await {
+        Ok(Some(next)) => {
+            let info = settings::games_info(&next);
+            state.games.set_games(game_specs(&info));
+            *state.games_info.lock().unwrap() = info;
+            *state.catalog.lock().unwrap() = next.clone();
+            let _ = app.emit("catalog", next);
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("无法更新游戏目录：{error}"),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        // 单实例：第二个实例把参数交给已运行的实例后退出。
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            show_main(app);
+            if let Some(link) = parse_link(&argv) {
+                let _ = app.emit("deeplink", link);
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .register_uri_scheme_protocol(catalog::ASSET_SCHEME, |ctx, request| {
+            catalog::serve(&ctx.app_handle().state::<AppState>().data_dir, request.uri().path())
+        })
+        .register_asynchronous_uri_scheme_protocol(GAME_SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let path = request.uri().path().to_string();
+            std::thread::spawn(move || {
+                let response = serve_game_file(&app, &path);
+                if cfg!(debug_assertions) {
+                    println!("[game-protocol] {path} {}", response.status().as_u16());
+                }
+                responder.respond(response)
+            });
+        })
+        .setup(setup)
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            update_settings,
+            choose_install_root,
+            open_data_folder,
+            game_install,
+            game_repair,
+            game_pause,
+            game_uninstall,
+            game_check_updates,
+            game_open_folder,
+            game_launch,
+            lobby,
+            account_create,
+            account_login,
+            account_me,
+            account_secret,
+            account_logout,
+            window_minimize,
+            window_close,
+            launcher_check_update,
+            launcher_install_update,
+            debug_log,
+        ])
+        .build(tauri::generate_context!())
+        .expect("电警喵启动器无法启动")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // 主窗口隐藏到托盘时，关闭游戏窗口不应让启动器退出。
+                let state = app.state::<AppState>();
+                if code.is_none() && !state.quitting.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_and_urls() {
+        assert_eq!(parse_link(&["app".into(), "--game=glorton".into()]), Some(json!({ "gameId": "glorton" })));
+        assert_eq!(parse_link(&["dianjingmiao://game/glorton/".into()]), Some(json!({ "gameId": "glorton" })));
+        assert_eq!(parse_link(&["dianjingmiao://lobby".into()]), Some(json!({ "view": "lobby" })));
+        assert_eq!(parse_link(&["dianjingmiao://join/glorton/AB12/".into()]), Some(json!({ "gameId": "glorton", "join": "AB12" })));
+        assert_eq!(parse_link(&["dianjingmiao://join/glorton/a b".into()]), None);
+        assert_eq!(parse_link(&["--other".into()]), None);
+        let url = game_url("test.game", "data/world.pak");
+        assert!(url.as_str().ends_with("/test.game/data/world.pak"));
+        assert_eq!(percent_decode("a%20b%E6%B7%B1"), "a b深");
+    }
+}

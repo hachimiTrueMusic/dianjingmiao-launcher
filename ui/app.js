@@ -1,0 +1,1056 @@
+'use strict';
+
+const api = window.launcher;
+const I = window.Icons;
+const $ = (selector, root = document) => root.querySelector(selector);
+
+const el = {
+  backdrop: $('#backdrop'),
+  sideGames: $('#side-games'),
+  pickerButton: $('#picker-button'),
+  logotype: $('#logotype'),
+  home: $('#home'),
+  picker: $('#picker'),
+  quick: $('#quick-links'),
+  action: $('#action-area'),
+  modalLayer: $('#modal-layer'),
+  modal: $('#modal'),
+  menuLayer: $('#menu-layer'),
+  toast: $('#toast'),
+  updateCard: $('#update-card'),
+  updateBadge: $('#update-badge'),
+};
+
+const state = {
+  catalog: [],
+  games: {},
+  settings: {},
+  running: new Set(),
+  selected: null,
+  view: 'home',
+  banner: 0,
+  autoplay: true,
+  newsTab: '活动',
+  me: null,
+  modal: null, // { type, ...options }
+  lobby: { filter: 'all', status: new Map(), rooms: new Map(), loaded: false, error: false },
+  info: {},
+  // 启动器自更新：phase = idle | available | downloading | installing
+  update: { info: null, phase: 'idle', open: false, downloaded: 0, total: null, error: '' },
+};
+
+const NEWS_TABS = ['活动', '公告', '资讯'];
+const SPEEDS = [0, 1, 5, 10, 20];
+let bannerTimer = null;
+let toastTimer = null;
+
+// ---------- 工具 ----------
+function esc(value = '') {
+  return String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+const game = (id = state.selected) => state.catalog.find((item) => item.id === id);
+// 图片：随程序分发的路径（games/…）在 ./assets 下；开发者发布的图片由后台缓存后以完整地址给出。
+const asset = (path) => esc(/^[a-z][a-z0-9+.-]*:/.test(path) ? path : `./assets/${path}`);
+const art = (g) => asset(g.artwork);
+const thumb = (g) => asset(g.thumb ?? g.artwork);
+const bannerArt = (g, b) => (b.image ? asset(b.image) : art(g));
+// 只显示有内容的资讯分类。
+const newsTabs = (g) => NEWS_TABS.filter((tab) => g.news?.[tab]?.length);
+const number = new Intl.NumberFormat('zh-CN');
+
+function bytes(value) {
+  if (!value) return '0 MB';
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(0)} KB`;
+  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  return `${(value / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function duration(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '--:--';
+  const s = Math.ceil(seconds);
+  const pad = (n) => String(n).padStart(2, '0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
+}
+
+function toast(message) {
+  el.toast.textContent = message;
+  el.toast.classList.add('visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.toast.classList.remove('visible'), 2600);
+}
+
+async function attempt(fn) {
+  try {
+    return await fn();
+  } catch (error) {
+    toast(error.message || '暂时无法完成，请重试。');
+    return undefined;
+  }
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('已复制');
+  } catch {
+    toast('无法复制，请手动选择文本。');
+  }
+}
+
+// ---------- 背景 ----------
+function renderBackdrop() {
+  const g = game();
+  const current = el.backdrop.lastElementChild;
+  if (current?.dataset.game === g.id) return;
+  const img = new Image();
+  img.alt = '';
+  img.dataset.game = g.id;
+  img.decoding = 'async';
+  img.src = art(g);
+  el.backdrop.append(img);
+  const show = () => requestAnimationFrame(() => img.classList.add('shown'));
+  if (img.complete) show(); else img.addEventListener('load', show, { once: true });
+  setTimeout(() => {
+    for (const old of [...el.backdrop.children]) if (old !== el.backdrop.lastElementChild) old.remove();
+  }, 700);
+  document.documentElement.style.setProperty('--game-accent', g.color);
+}
+
+// ---------- 侧栏 ----------
+function renderSidebar() {
+  const shown = state.catalog.filter((g) => g.id === state.selected || state.games[g.id]?.installedVersion ||
+    ['downloading', 'paused', 'verifying'].includes(state.games[g.id]?.state));
+  el.sideGames.innerHTML = shown.map((g) => {
+    const s = state.games[g.id] ?? {};
+    const badge = ['downloading', 'verifying'].includes(s.state) ? I.download : s.state === 'update' ? I.refresh : '';
+    return `<button type="button" class="side-game ${g.id === state.selected && state.view === 'home' ? 'active' : ''}"
+      data-select="${g.id}" title="${esc(g.name)}" aria-label="${esc(g.name)}">
+      <img src="${thumb(g)}" alt="">${badge ? `<span class="side-badge">${badge}</span>` : ''}</button>`;
+  }).join('');
+  el.pickerButton.innerHTML = I.grid;
+  el.pickerButton.classList.toggle('active', state.view === 'picker');
+  el.pickerButton.setAttribute('aria-pressed', String(state.view === 'picker'));
+}
+
+function renderLogotype() {
+  const g = game();
+  el.logotype.innerHTML = `<strong>${esc(g.name)}</strong><span><i></i>${esc(g.nameEn)}</span>`;
+}
+
+// ---------- 首页 ----------
+function renderHome(animate = false) {
+  const g = game();
+  const tabs = newsTabs(g);
+  const tab = tabs.includes(state.newsTab) ? state.newsTab : tabs[0];
+  const items = (tab && g.news[tab]) ?? [];
+  state.banner %= g.banners.length;
+  el.home.innerHTML = `
+    <h1 class="slogan"><em>${esc(g.slogan[0])}</em><span class="comma">，</span>${esc(g.slogan[1])}</h1>
+    <div class="hot-row">
+      <button type="button" class="pill-button" data-action="highlights">版本热点</button>
+      <button type="button" class="round-button" data-action="autoplay" aria-label="${state.autoplay ? '暂停轮播' : '继续轮播'}" title="${state.autoplay ? '暂停轮播' : '继续轮播'}">${state.autoplay ? I.pause : I.play}</button>
+    </div>
+    <section class="news" aria-label="活动与公告">
+      <div class="banner" aria-roledescription="轮播">
+        <div class="banner-track" style="transform:translateX(-${state.banner * 100}%)">
+          ${g.banners.map((b, i) => `
+            <div class="banner-slide" aria-hidden="${i !== state.banner}">
+              <img src="${bannerArt(g, b)}" class="${b.image ? 'own' : ''}" alt="" style="object-position:${esc(b.focus ?? '50% 50%')}">
+              <div class="banner-copy"><small>${esc(g.name)}</small><strong>${esc(b.title)}</strong><span>${esc(b.caption)}</span></div>
+            </div>`).join('')}
+        </div>
+        ${g.banners.length > 1 ? `<div class="banner-dots">${g.banners.map((_, i) => `<button type="button" class="${i === state.banner ? 'active' : ''}" data-banner="${i}" aria-label="第 ${i + 1} 张"></button>`).join('')}</div>` : ''}
+      </div>
+      <div class="news-tabs" role="tablist">
+        ${tabs.map((name) => `<button type="button" role="tab" class="${name === tab ? 'active' : ''}" aria-selected="${name === tab}" data-news="${name}">${name}</button>`).join('')}
+      </div>
+      <ul class="news-list" role="tabpanel">
+        ${items.slice(0, 2).map((item) => `<li><button type="button" data-action="highlights"><span>${esc(item.title)}</span><time>${esc(item.date)}</time></button></li>`).join('')}
+      </ul>
+    </section>`;
+  el.home.classList.toggle('entering', animate);
+  scheduleBanner();
+}
+
+function scheduleBanner() {
+  clearInterval(bannerTimer);
+  const g = game();
+  if (!state.autoplay || g.banners.length < 2 || state.view !== 'home') return;
+  bannerTimer = setInterval(() => {
+    state.banner = (state.banner + 1) % game().banners.length;
+    const track = $('.banner-track', el.home);
+    if (!track) return;
+    track.style.transform = `translateX(-${state.banner * 100}%)`;
+    el.home.querySelectorAll('.banner-dots button').forEach((dot, i) => dot.classList.toggle('active', i === state.banner));
+  }, 5000);
+}
+
+function renderQuickLinks() {
+  const rooms = state.lobby.status.get(state.selected)?.rooms;
+  const links = [
+    ['lobby', I.users, '组队大厅', rooms ? `<span class="dot">${rooms > 99 ? '99+' : rooms}</span>` : ''],
+    ['account', I.user, state.me ? esc(state.me.nickname) : '登录 / 注册', ''],
+    ['folder', I.folder, '游戏目录', ''],
+    ['check-updates', I.refresh, '检查更新', ''],
+  ];
+  el.quick.innerHTML = links.map(([action, icon, label, extra]) =>
+    `<button type="button" class="quick-link" data-action="${action}" aria-label="${label}">${icon}<span class="tip">${label}</span>${extra}</button>`).join('');
+}
+
+// ---------- 开始游戏区域 ----------
+function renderAction() {
+  const g = game();
+  const s = state.games[g.id] ?? { state: 'none' };
+  const running = state.running.has(g.id);
+  const reserved = state.settings.reserved?.includes(g.id);
+  const more = `<button type="button" class="more-button" data-action="menu" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${I.menu}</button>`;
+  let note = '';
+  let panel = '';
+  let button;
+
+  if (g.status !== 'released') {
+    note = `<p class="action-note">${esc(g.releaseNote ?? '敬请期待')}</p>`;
+    button = reserved
+      ? `<button type="button" class="start-button secondary" data-action="reserve"><span class="glyph">${I.check}</span>已预约</button>`
+      : `<button type="button" class="start-button" data-action="reserve"><span class="glyph">${I.calendar}</span>预约游戏</button>`;
+  } else if (['downloading', 'verifying', 'paused'].includes(s.state)) {
+    const p = s.progress ?? { done: 0, total: 0, speed: 0, phase: 'preparing' };
+    const percent = p.total ? Math.min(100, (p.done / p.total) * 100) : 0;
+    const label = s.state === 'paused' ? '已暂停' : s.state === 'verifying' ? '正在校验' :
+      p.phase === 'checking' ? '正在检查文件' : p.phase === 'finishing' ? '正在完成安装' :
+      p.phase === 'preparing' ? '正在准备' : s.installedVersion ? '正在更新' : '正在下载';
+    const detail = s.state === 'paused' || p.phase !== 'downloading'
+      ? `${bytes(p.done)} / ${bytes(p.total)}`
+      : `${bytes(p.speed)}/s · 剩余 ${duration((p.total - p.done) / p.speed)}`;
+    panel = `<div class="progress-panel ${s.state === 'paused' ? 'paused' : ''}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(percent)}" aria-label="${label}">
+      <div class="progress-top"><strong>${label}<b>${percent.toFixed(1)}%</b></strong><span>${detail}</span></div>
+      <div class="progress-bar"><i style="width:${percent}%"></i></div></div>`;
+    button = s.state === 'paused'
+      ? `<button type="button" class="start-button" data-action="install"><span class="glyph">${I.download}</span>继续下载</button>`
+      : `<button type="button" class="start-button secondary" data-action="pause"><span class="glyph">${I.pause}</span>暂停</button>`;
+  } else if (s.state === 'update') {
+    note = `<p class="action-note">发现新版本 ${esc(s.latestVersion)}（当前 ${esc(s.installedVersion)}）</p>`;
+    button = `<button type="button" class="start-button" data-action="install"><span class="glyph">${I.refresh}</span>更新游戏</button>`;
+  } else if (s.state === 'installed') {
+    button = running
+      ? `<button type="button" class="start-button" disabled><span class="glyph">${I.play}</span>游戏运行中</button>`
+      : `<button type="button" class="start-button" data-action="launch"><span class="glyph">${I.play}</span>开始游戏</button>`;
+  } else {
+    button = `<button type="button" class="start-button" data-action="install"><span class="glyph">${I.download}</span>下载游戏</button>`;
+  }
+  const online = state.lobby.status.get(g.id)?.online;
+  if (!note && online) note = `<p class="action-note"><span class="online-dot"></span>${number.format(online)} 人正在玩</p>`;
+  if (s.error) note = `<p class="action-note error">${esc(s.error)}</p>`;
+  el.action.innerHTML = `${note}${panel}${button}${more}`;
+}
+
+// ---------- 游戏选择 ----------
+function renderPicker() {
+  const g = game();
+  el.picker.innerHTML = `
+    <p class="picker-desc">${esc(g.description)}</p>
+    <div class="picker-row" role="listbox" aria-label="选择游戏">
+      ${state.catalog.map((item) => {
+        const s = state.games[item.id] ?? {};
+        const tag = item.status !== 'released' ? '<span class="tag">预约</span>'
+          : s.installedVersion ? '<span class="tag installed">已安装</span>' : '';
+        return `<button type="button" class="game-card ${item.id === g.id ? 'selected' : ''}" role="option" aria-selected="${item.id === g.id}" data-pick="${item.id}">
+          <span class="cover">${tag}<img src="${thumb(item)}" alt=""><strong>${esc(item.name)}</strong></span>
+          <span>${esc(item.name)}</span></button>`;
+      }).join('')}
+    </div>`;
+}
+
+function setView(view) {
+  state.view = view;
+  document.body.classList.toggle('picking', view === 'picker');
+  el.picker.hidden = view !== 'picker';
+  if (view === 'picker') renderPicker();
+  else renderHome(true);
+  renderSidebar();
+  scheduleBanner();
+}
+
+function select(gameId, { view } = {}) {
+  if (!game(gameId)) return;
+  const changed = gameId !== state.selected;
+  state.selected = gameId;
+  if (changed) {
+    state.banner = 0;
+    api.updateSettings({ selectedGame: gameId }).catch(() => {});
+  }
+  renderBackdrop();
+  renderLogotype();
+  renderQuickLinks();
+  renderAction();
+  if (view) setView(view);
+  else if (state.view === 'picker') { renderPicker(); renderSidebar(); }
+  else { renderHome(changed); renderSidebar(); }
+}
+
+function renderAll() {
+  renderBackdrop();
+  renderLogotype();
+  renderSidebar();
+  renderQuickLinks();
+  renderAction();
+  if (state.view === 'picker') renderPicker(); else renderHome();
+}
+
+// ---------- 菜单 ----------
+function openMenu(anchor) {
+  const g = game();
+  const s = state.games[g.id] ?? {};
+  const busy = ['downloading', 'verifying'].includes(s.state);
+  const installed = !!s.installedVersion;
+  const released = g.status === 'released';
+  const items = [
+    ['repair', I.shield, '校验游戏文件', !installed || busy || state.running.has(g.id)],
+    ['folder', I.folder, '打开游戏目录', !installed],
+    ['check-updates', I.refresh, '检查更新', !released],
+    ['lobby', I.users, '组队大厅', false],
+    null,
+    ['settings-download', I.download, '下载设置', false],
+    ['uninstall', I.trash, '卸载游戏', !installed || busy || state.running.has(g.id), 'danger'],
+  ];
+  el.menuLayer.innerHTML = `<div class="menu" role="menu">${items.map((item) => item === null ? '<hr>' :
+    `<button type="button" role="menuitem" class="${item[4] ?? ''}" data-action="${item[0]}" ${item[3] ? 'disabled' : ''}>${item[1]}${item[2]}</button>`).join('')}</div>`;
+  el.menuLayer.hidden = false;
+  const menu = $('.menu', el.menuLayer);
+  const rect = anchor.getBoundingClientRect();
+  menu.style.right = `${window.innerWidth - rect.right}px`;
+  menu.style.bottom = `${window.innerHeight - rect.top + 10}px`;
+  anchor.setAttribute('aria-expanded', 'true');
+  menu.querySelector('button:not(:disabled)')?.focus();
+}
+
+function closeMenu() {
+  if (el.menuLayer.hidden) return;
+  el.menuLayer.hidden = true;
+  el.menuLayer.innerHTML = '';
+  $('.more-button')?.setAttribute('aria-expanded', 'false');
+}
+
+// ---------- 弹窗 ----------
+function openModal(modal) {
+  state.modal = modal;
+  renderModal();
+  el.modalLayer.hidden = false;
+  requestAnimationFrame(() => el.modal.querySelector('[autofocus], .modal-body input, .nav-item.active, button')?.focus());
+}
+
+function closeModal() {
+  state.modal = null;
+  el.modalLayer.hidden = true;
+  el.modal.innerHTML = '';
+  renderUpdate();
+}
+
+function renderModal() {
+  const m = state.modal;
+  if (!m) return;
+  const scroll = $('.modal-body', el.modal)?.scrollTop ?? 0;
+  const renderers = { settings: settingsModal, lobby: lobbyModal, account: accountModal, room: roomModal, highlights: highlightsModal, confirm: confirmModal };
+  const { compact, html } = renderers[m.type](m);
+  el.modal.className = `modal${compact ? ' compact' : ''}`;
+  el.modal.setAttribute('aria-labelledby', 'modal-title');
+  el.modal.innerHTML = `<button type="button" class="modal-close" data-action="close-modal" aria-label="关闭">${I.close}</button>${html}`;
+  const body = $('.modal-body', el.modal);
+  if (body && m.keepScroll) body.scrollTop = scroll;
+  m.keepScroll = false;
+  renderUpdate();
+}
+
+const toggle = (key, label, badge = '', hint = '') => `
+  <div class="row"><span class="row-label"><span>${label}${hint ? `<small>${hint}</small>` : ''}</span>${badge ? `<span class="badge">${badge}</span>` : ''}</span>
+    <label class="switch"><input type="checkbox" data-setting="${key}" ${state.settings[key] ? 'checked' : ''} aria-label="${label}"><span></span></label></div>`;
+
+function settingsModal(m) {
+  const tabs = ['通用', '下载', '通知', '工具', '关于'];
+  const tab = tabs.includes(m.tab) ? m.tab : '通用';
+  let body = '';
+  if (tab === '通用') {
+    body = `
+      <p class="group-label">启动设置</p>
+      <div class="group">
+        ${toggle('autoStart', '开机自动运行电警喵启动器', '推荐')}
+        ${toggle('restoreAfterGame', '退出游戏后自动弹出启动器主界面', '', '启动游戏时启动器会自动隐藏')}
+      </div>
+      <p class="group-label">关闭设置</p>
+      <div class="group"><div class="row row-stack"><span>关闭窗口</span>
+        <label class="radio"><input type="radio" name="closeAction" value="tray" ${state.settings.closeAction === 'tray' ? 'checked' : ''}>最小化到系统托盘<span class="badge">推荐</span></label>
+        <label class="radio"><input type="radio" name="closeAction" value="quit" ${state.settings.closeAction === 'quit' ? 'checked' : ''}>退出启动器</label>
+      </div></div>
+      <p class="group-label">游戏更新</p>
+      <div class="group">${toggle('silentUpdate', '有新版本时在后台自动更新游戏')}</div>`;
+  } else if (tab === '下载') {
+    body = `
+      <p class="group-label">安装位置</p>
+      <div class="group"><div class="row row-stack"><span>新游戏的默认安装目录</span>
+        <div class="secret-row"><span class="path" title="${esc(state.settings.installRoot)}">${esc(state.settings.installRoot)}</span>
+        <button type="button" class="btn" data-action="choose-root">更改</button></div>
+      </div></div>
+      <p class="group-label">下载限速</p>
+      <div class="group"><div class="row row-stack"><span>限制下载速度，避免影响其他网络应用</span>
+        <div class="chips">${SPEEDS.map((mb) => {
+          const value = mb * 1024 * 1024;
+          return `<button type="button" class="chip ${state.settings.speedLimit === value ? 'active' : ''}" data-speed="${value}">${mb ? `${mb} MB/s` : '不限速'}</button>`;
+        }).join('')}</div>
+      </div></div>`;
+  } else if (tab === '通知') {
+    body = `
+      <p class="group-label">系统通知</p>
+      <div class="group">
+        ${toggle('notifyDownload', '下载、更新完成后通知我', '', '启动器在后台时以系统通知提醒')}
+        ${toggle('notifyUpdate', '游戏有新版本时通知我')}
+      </div>
+      <p class="group-label">玩家上线提醒</p>
+      <div class="group">
+        ${state.catalog.filter((g) => g.status === 'released').map((g) => `
+          <div class="row"><span class="row-label"><span>有玩家开始玩「${esc(g.name)}」时通知我</span></span>
+            <label class="switch"><input type="checkbox" data-notify-online="${g.id}" ${state.settings.notifyOnline?.includes(g.id) ? 'checked' : ''} aria-label="有玩家开始玩「${esc(g.name)}」时通知我"><span></span></label></div>`).join('')}
+      </div>
+      <p class="group-hint">同一个游戏 10 分钟内最多提醒一次，你自己在玩时不提醒。启动器需要在后台运行（通用设置里关闭时选择最小化到托盘）。</p>`;
+  } else if (tab === '工具') {
+    body = `
+      <p class="group-label">游戏</p>
+      <div class="group">
+        <div class="row"><span>检查所有已安装游戏的更新</span><button type="button" class="btn" data-action="check-updates">检查更新</button></div>
+        <div class="row"><span>校验当前游戏「${esc(game().name)}」的文件完整性</span><button type="button" class="btn" data-action="repair" ${state.games[state.selected]?.installedVersion ? '' : 'disabled'}>校验修复</button></div>
+      </div>
+      <p class="group-label">启动器</p>
+      <div class="group">
+        <div class="row"><span>打开启动器数据目录（日志、配置、大厅数据）</span><button type="button" class="btn" data-action="data-folder">打开</button></div>
+      </div>`;
+  } else {
+    body = `
+      <div class="about"><img src="./assets/icon.png" alt=""><h3>电警喵启动器</h3><p>版本 ${esc(state.info.version)}</p>
+        ${state.update.info ? '' : `<button type="button" class="btn" data-action="check-launcher-update">${I.refresh}检查启动器更新</button>`}</div>
+      ${state.update.info ? `<div class="update-inline">${updateHtml()}</div>` : ''}
+      <div class="group kv">
+        <div class="row"><span>启动器 ID</span><span class="mono">${esc(state.info.appConfig.launcherId)}</span></div>
+        <div class="row"><span>渠道</span><span>${esc(state.info.appConfig.channel)}</span></div>
+        <div class="row"><span>大厅服务</span><span class="mono">${esc(state.info.server)}</span></div>
+        <div class="row"><span>运行平台</span><span>${esc(state.info.platform)}</span></div>
+      </div>`;
+  }
+  return {
+    html: `
+      <nav class="modal-nav" aria-label="设置分类"><h2 id="modal-title">设置</h2>
+        ${tabs.map((name) => `<button type="button" class="nav-item ${name === tab ? 'active' : ''}" data-settings-tab="${name}">${name}</button>`).join('')}</nav>
+      <div class="modal-body"><h3 class="modal-title">${tab}</h3>${body}</div>`,
+  };
+}
+
+function roomsFor(filter) {
+  const ids = filter === 'all' ? state.catalog.map((g) => g.id) : [filter];
+  return ids.flatMap((id) => state.lobby.rooms.get(id) ?? []).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+// 实时房间（游戏服务器上报）可直接加入；招募帖显示发布者的昵称，复制后在游戏中联系。
+function roomHtml(room) {
+  const g = game(room.gameId);
+  if (room.kind === 'live') {
+    const detail = [`${room.players}/${room.maxPlayers} 人`, room.status === 'playing' ? '对局中' : '等待中', room.note].filter(Boolean).map(esc).join(' · ');
+    return `<article class="room">
+      <img src="${thumb(g)}" alt="">
+      <div><h3>${esc(room.title)}</h3><p><b>${esc(g.name)}</b> · ${detail}</p></div>
+      <div class="room-actions">
+        <button type="button" class="btn primary" data-join="${esc(room.roomId)}" data-join-game="${esc(room.gameId)}" ${room.joinable ? '' : 'disabled'}>${room.joinable ? '加入' : '已满或对局中'}</button>
+      </div></article>`;
+  }
+  const mine = state.me?.playerId === room.owner.playerId;
+  return `<article class="room">
+    <img src="${thumb(g)}" alt="">
+    <div><h3>${esc(room.title)}</h3><p><b>${esc(g.name)}</b> · 招募${room.note ? ` · ${esc(room.note)}` : ''}</p></div>
+    <div class="room-actions">
+      <button type="button" class="btn" data-copy-room="${esc(room.roomId)}" title="复制发布者昵称">${I.copy}${esc(room.owner.nickname)}</button>
+      ${mine ? `<button type="button" class="btn ghost danger" data-delete-room="${esc(room.roomId)}">关闭</button>` : ''}
+    </div></article>`;
+}
+
+function lobbyModal(m) {
+  const filter = m.filter ?? 'all';
+  const rooms = roomsFor(filter);
+  const scope = filter === 'all' ? state.catalog : [game(filter)];
+  const online = scope.reduce((sum, g) => sum + (state.lobby.status.get(g.id)?.online ?? 0), 0);
+  const empty = state.lobby.error ? '大厅暂时无法读取，请稍后刷新。' : !state.lobby.loaded ? '正在读取…' : '暂时没有房间，来发布第一个招募吧。';
+  return {
+    html: `
+      <nav class="modal-nav" aria-label="按游戏筛选"><h2 id="modal-title">组队大厅</h2>
+        <button type="button" class="nav-item ${filter === 'all' ? 'active' : ''}" data-filter="all">${I.users.replace('<svg', '<svg style="width:22px;height:22px"')}全部游戏<small>${roomsFor('all').length}</small></button>
+        ${state.catalog.map((g) => `<button type="button" class="nav-item ${filter === g.id ? 'active' : ''}" data-filter="${g.id}"><img src="${thumb(g)}" alt="">${esc(g.name)}<small>${(state.lobby.rooms.get(g.id) ?? []).length}</small></button>`).join('')}
+      </nav>
+      <div class="modal-body">
+        <div class="modal-title-row"><h3 class="modal-title">${filter === 'all' ? '全部房间' : esc(game(filter).name)}</h3>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn ghost" data-action="lobby-refresh">${I.refresh}刷新</button>
+            <button type="button" class="btn primary" data-action="new-room">${I.plus}发布招募</button>
+          </div></div>
+        <p class="modal-sub">游戏里开的房间会出现在这里，点「加入」直接进入游戏。所有游戏都使用你的电警喵昵称。</p>
+        <div class="lobby-stats">
+          <div class="stat"><small>正在玩</small><strong>${state.lobby.loaded ? `${online ? '<span class="online-dot"></span>' : ''}${number.format(online)}` : '—'}</strong></div>
+          <div class="stat"><small>房间与招募</small><strong>${rooms.length}</strong></div>
+          <div class="stat"><small>我的昵称</small><strong style="font-size:15px">${state.me ? esc(state.me.nickname) : '未登录'}</strong></div>
+        </div>
+        <div class="rooms">${rooms.map(roomHtml).join('') || `<div class="empty">${I.users}${empty}</div>`}</div>
+      </div>`,
+  };
+}
+
+function gameOptions(selected) {
+  return state.catalog.map((g) => `<option value="${g.id}" ${g.id === selected ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+}
+
+function accountModal(m) {
+  if (!state.me) {
+    return {
+      compact: true,
+      html: `<div class="modal-body">
+        <h3 class="modal-title" id="modal-title">登录电警喵账号</h3>
+        <p class="modal-sub">所有游戏共用这个账号的玩家 ID 和昵称。</p>
+        <button type="button" class="btn primary block" data-action="create-account">创建新账号</button>
+        <p class="divider-text">或使用已有账号的登录口令</p>
+        <form class="form" id="login-form">
+          <label class="field">登录口令<input name="secret" type="password" autocomplete="current-password" required placeholder="粘贴登录口令"></label>
+          <p class="form-error" role="alert" hidden></p>
+          <button type="submit" class="btn block">登录</button>
+        </form></div>`,
+    };
+  }
+  return {
+    compact: true,
+    html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">我的账号</h3>
+      <form class="form" id="nickname-form" style="margin-bottom:22px">
+        <label class="field"><span>昵称 <small>所有游戏里都显示这个名字，最多 12 个字</small></span>
+          <div class="secret-row"><input name="nickname" class="input" maxlength="12" required value="${esc(state.me.nickname)}">
+            <button type="submit" class="btn primary">保存</button></div></label>
+        <p class="form-error" role="alert" hidden></p>
+      </form>
+      <div class="group" style="margin-bottom:22px">
+        <div class="row"><span>玩家 ID</span><span class="mono">${esc(state.me.playerId)}</span></div>
+        <div class="row row-stack"><span class="row-label"><span>登录口令<small>在其他电脑上输入口令即可登录同一账号，请妥善保管</small></span></span>
+          <div class="secret-row"><input id="secret-field" class="input" type="password" readonly value="${m.secret ? esc(m.secret) : '••••••••••••••••'}">
+            <button type="button" class="btn" data-action="reveal-secret">${m.reveal ? '隐藏' : '查看'}</button>
+            <button type="button" class="btn" data-action="copy-secret">复制</button></div></div>
+      </div>
+      <div class="form-actions" style="justify-content:flex-start">
+        <button type="button" class="btn ghost danger" data-action="logout">退出登录</button>
+      </div></div>`,
+  };
+}
+
+function roomModal(m) {
+  const gameId = m.gameId ?? state.selected;
+  return {
+    compact: true,
+    html: `<form class="modal-body form" id="room-form">
+      <h3 class="modal-title" id="modal-title" style="margin:0">发布招募</h3>
+      <p class="modal-sub" style="margin:-6px 0 4px">其他玩家会看到你的昵称「${esc(state.me.nickname)}」，在游戏里找你组队。</p>
+      <label class="field">游戏<select name="gameId">${gameOptions(gameId)}</select></label>
+      <label class="field">标题<input name="title" maxlength="40" required placeholder="例如：周末一起开黑" autofocus></label>
+      <label class="field"><span>说明 <small>选填</small></span><textarea name="note" maxlength="120" rows="2" placeholder="集合时间或玩法"></textarea></label>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="form-actions"><button type="button" class="btn ghost" data-action="back-to-lobby">取消</button><button type="submit" class="btn primary">发布</button></div>
+    </form>`,
+  };
+}
+
+function highlightsModal() {
+  const g = game();
+  const s = state.games[g.id] ?? {};
+  return {
+    compact: true,
+    html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">${esc(g.name)} · 版本热点</h3>
+      <div class="group" style="margin-bottom:18px">
+        <div class="row"><span>最新版本</span><span>${g.status !== 'released' ? '未上线' : s.latestVersion ? esc(s.latestVersion) : '—'}</span></div>
+        <div class="row"><span>本地版本</span><span>${s.installedVersion ? esc(s.installedVersion) : '未安装'}</span></div>
+      </div>
+      ${newsTabs(g).map((tab) => (g.news[tab]?.length ? `<p class="group-label">${tab}</p><div class="group">${g.news[tab].map((item) =>
+        `<div class="row"><span>${esc(item.title)}</span><span style="color:var(--text-3)">${esc(item.date)}</span></div>`).join('')}</div>` : '')).join('')}
+    </div>`,
+  };
+}
+
+function confirmModal(m) {
+  const g = game(m.gameId);
+  return {
+    compact: true,
+    html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">卸载「${esc(g.name)}」？</h3>
+      <p class="modal-sub" style="margin:-8px 0 22px">将删除该游戏的程序与资源文件，之后需要重新下载才能游玩。游戏自己生成的存档、设置和录像会保留在原目录。</p>
+      <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal" autofocus>取消</button>
+        <button type="button" class="btn primary" data-action="confirm-uninstall">卸载</button></div>
+    </div>`,
+  };
+}
+
+// ---------- 大厅数据 ----------
+async function refreshLobby({ quiet = true } = {}) {
+  try {
+    const [status, ...lists] = await Promise.all([
+      api.lobby('GET', '/v1/game-status'),
+      ...state.catalog.map((g) => api.lobby('GET', `/v1/games/${encodeURIComponent(g.id)}/rooms`)),
+    ]);
+    state.lobby.status = new Map(status.map((item) => [item.gameId, item]));
+    state.lobby.rooms = new Map(state.catalog.map((g, i) => [g.id, lists[i]]));
+    state.lobby.loaded = true;
+    state.lobby.error = false;
+    if (!quiet) toast('大厅已更新');
+  } catch (error) {
+    state.lobby.error = true;
+    if (!quiet) toast(error.message);
+  }
+  renderQuickLinks();
+  if (state.modal?.type === 'lobby') { state.modal.keepScroll = true; renderModal(); }
+}
+
+function findRoom(roomId) {
+  for (const rooms of state.lobby.rooms.values()) {
+    const room = rooms.find((item) => item.roomId === roomId);
+    if (room) return room;
+  }
+  return null;
+}
+
+function requireAccount(next) {
+  if (state.me) return true;
+  openModal({ type: 'account', after: next });
+  toast('登录后即可使用');
+  return false;
+}
+
+function afterSignIn() {
+  const next = state.modal?.after;
+  renderQuickLinks();
+  if (next === 'room') openModal({ type: 'room', gameId: state.lobby.lastFilter });
+  else openModal({ type: 'account' });
+}
+
+// ---------- 启动与加入 ----------
+// 联机游戏要求客户端与服务器版本一致：启动前先确认没有新版本（离线或超时则直接启动）。
+async function launchGame(gameId, join = null) {
+  const latest = await Promise.race([api.game.checkUpdates().catch(() => null), new Promise((done) => setTimeout(done, 4000, null))]);
+  if (latest) {
+    state.games = latest;
+    if (latest[gameId]?.state === 'update') {
+      renderAll();
+      toast('发现新版本，请先更新游戏');
+      return false;
+    }
+  }
+  const ok = await attempt(() => api.game.launch(gameId, join));
+  if (ok) state.running.add(gameId);
+  return ok;
+}
+
+// 加入房间：游戏需已安装；游戏已在运行时复制房间号，由玩家在游戏里输入。
+async function joinRoom(gameId, roomId) {
+  if (!game(gameId)) return;
+  if (state.running.has(gameId)) {
+    copy(roomId);
+    toast(`游戏正在运行，房间号 ${roomId} 已复制`);
+    return;
+  }
+  if (!state.games[gameId]?.installedVersion) {
+    closeModal();
+    select(gameId, { view: 'home' });
+    toast('请先安装游戏');
+    return;
+  }
+  if (await launchGame(gameId, roomId)) {
+    closeModal();
+    toast('正在进入房间…');
+  }
+  renderAction();
+}
+
+function openLink(link) {
+  if (link.gameId && game(link.gameId)) select(link.gameId, { view: 'home' });
+  if (link.join) joinRoom(link.gameId, link.join);
+  else if (link.view === 'lobby') actions.lobby();
+}
+
+// ---------- 事件 ----------
+// ---------- 启动器自更新 ----------
+// 游戏下载 / 校验中或运行中时不打扰：只在标题栏显示一个小标记，等用户自己点开。
+function launcherBusy() {
+  return state.running.size > 0 || Object.values(state.games).some((s) => ['downloading', 'verifying'].includes(s.state));
+}
+
+function updateHtml() {
+  const u = state.update;
+  const info = u.info;
+  const busy = launcherBusy();
+  let status = '';
+  if (u.phase === 'downloading') {
+    const percent = u.total ? Math.min(100, Math.floor((u.downloaded / u.total) * 100)) : 0;
+    status = `<div class="update-progress">
+      <div class="progress-top"><strong>正在下载<b>${u.total ? `${percent}%` : ''}</b></strong></div>
+      <div class="progress-bar"><i style="width:${percent}%"></i></div></div>`;
+  } else if (u.phase === 'installing') {
+    status = '<p class="update-note">正在安装…</p>';
+  } else if (u.error) {
+    status = `<p class="update-note error">${esc(u.error)}</p>`;
+  } else if (busy) {
+    status = '<p class="update-note">游戏结束后再更新</p>';
+  }
+  const working = u.phase === 'downloading' || u.phase === 'installing';
+  return `
+    <div class="update-head"><span class="update-icon">${I.download}</span>
+      <div><strong id="update-title">新版本 ${esc(info.version)}</strong></div></div>
+    ${info.notes ? `<div class="update-notes">${esc(info.notes)}</div>` : ''}
+    ${status}
+    <div class="update-actions">
+      <button type="button" class="btn ghost" data-action="update-later" ${working ? 'disabled' : ''}>稍后</button>
+      <button type="button" class="btn primary" data-action="update-now" ${working || busy ? 'disabled' : ''}>立即更新</button>
+    </div>`;
+}
+
+function renderUpdate() {
+  const u = state.update;
+  // 设置窗口打开时，更新信息显示在「关于」页中，不再叠加浮动提示。
+  const showCard = Boolean(u.info && u.open && !state.modal);
+  el.updateCard.hidden = !showCard;
+  if (showCard) el.updateCard.innerHTML = updateHtml();
+  el.updateBadge.hidden = !(u.info && !showCard);
+  el.updateBadge.innerHTML = `${I.download}<span>${u.phase === 'downloading' ? '更新中' : '有新版本'}</span>`;
+  if (state.modal?.type === 'settings' && state.modal.tab === '关于') {
+    const inline = $('.update-inline', el.modal);
+    if (inline && u.info) inline.innerHTML = updateHtml();
+  }
+}
+
+async function checkLauncherUpdate({ manual = false } = {}) {
+  const u = state.update;
+  if (u.phase === 'downloading' || u.phase === 'installing') return;
+  if (manual) toast('正在检查启动器更新…');
+  let info;
+  try {
+    info = await api.launcherUpdate.check();
+  } catch (error) {
+    // 启动时的自动检查失败（离线、服务不可用）保持安静，只在手动检查时提示。
+    if (manual) toast(error.status === 0 || !error.message ? '无法检查启动器更新，请稍后重试。' : error.message);
+    return;
+  }
+  if (!info) {
+    if (manual) toast('启动器已是最新版本');
+    return;
+  }
+  const isNew = u.info?.version !== info.version;
+  u.info = info;
+  u.phase = 'available';
+  u.error = '';
+  if (manual || (isNew && !launcherBusy())) u.open = true;
+  if (state.modal?.type === 'settings' && state.modal.tab === '关于') { state.modal.keepScroll = true; renderModal(); }
+  renderUpdate();
+}
+
+async function installLauncherUpdate() {
+  const u = state.update;
+  if (launcherBusy()) { toast('游戏正在下载或运行，完成后再更新启动器'); return; }
+  Object.assign(u, { phase: 'downloading', downloaded: 0, total: null, error: '' });
+  renderUpdate();
+  try {
+    // Windows 上安装程序接管后启动器会退出，并在安装完成后自动重新启动。
+    await api.launcherUpdate.install();
+    u.phase = 'installing';
+  } catch (error) {
+    Object.assign(u, { phase: 'available', error: error.message || '启动器更新失败，请稍后重试。' });
+  }
+  renderUpdate();
+}
+
+const actions = {
+  home: () => setView('home'),
+  picker: () => setView(state.view === 'picker' ? 'home' : 'picker'),
+  settings: () => openModal({ type: 'settings', tab: '通用' }),
+  'settings-download': () => openModal({ type: 'settings', tab: '下载' }),
+  minimize: () => api.window.minimize(),
+  'close-window': () => api.window.close(),
+  'close-modal': closeModal,
+  highlights: () => openModal({ type: 'highlights' }),
+  autoplay: () => { state.autoplay = !state.autoplay; renderHome(); },
+  lobby: () => {
+    const filter = game().status === 'released' || state.lobby.rooms.get(state.selected)?.length ? state.selected : 'all';
+    openModal({ type: 'lobby', filter });
+    refreshLobby();
+  },
+  'lobby-refresh': () => refreshLobby({ quiet: false }),
+  'new-room': () => {
+    state.lobby.lastFilter = state.modal?.filter && state.modal.filter !== 'all' ? state.modal.filter : state.selected;
+    if (requireAccount('room')) openModal({ type: 'room', gameId: state.lobby.lastFilter });
+  },
+  'back-to-lobby': () => openModal({ type: 'lobby', filter: state.lobby.lastFilter ?? 'all' }),
+  account: () => openModal({ type: 'account' }),
+  folder: () => attempt(() => api.game.openFolder(state.selected)),
+  'data-folder': () => attempt(() => api.openDataFolder()),
+  'check-launcher-update': () => checkLauncherUpdate({ manual: true }),
+  'launcher-update': () => { state.update.open = true; if (state.modal) closeModal(); else renderUpdate(); },
+  'update-later': () => { state.update.open = false; state.update.error = ''; renderUpdate(); },
+  'update-now': installLauncherUpdate,
+  'check-updates': async () => {
+    toast('正在检查更新…');
+    const games = await attempt(() => api.game.checkUpdates());
+    if (!games) return;
+    state.games = games;
+    renderAll();
+    const updates = Object.values(games).filter((s) => s.state === 'update').length;
+    toast(updates ? `${updates} 个游戏有可用更新` : '所有游戏均为最新版本');
+  },
+  install: () => attempt(() => api.game.install(state.selected)),
+  pause: () => attempt(() => api.game.pause(state.selected)),
+  repair: async () => {
+    closeModal();
+    if (await attempt(() => api.game.repair(state.selected))) toast('开始校验游戏文件');
+  },
+  uninstall: () => openModal({ type: 'confirm', gameId: state.selected }),
+  'confirm-uninstall': async (button) => {
+    button.disabled = true;
+    const gameId = state.modal?.gameId ?? state.selected;
+    const done = await attempt(() => api.game.uninstall(gameId));
+    closeModal();
+    if (done) toast(`「${game(gameId).name}」已卸载`);
+  },
+  launch: async (button) => {
+    button.disabled = true;
+    await launchGame(state.selected);
+    renderAction();
+  },
+  reserve: async () => {
+    const reserved = new Set(state.settings.reserved ?? []);
+    const had = reserved.has(state.selected);
+    if (had) reserved.delete(state.selected); else reserved.add(state.selected);
+    const settings = await attempt(() => api.updateSettings({ reserved: [...reserved] }));
+    if (!settings) return;
+    state.settings = settings;
+    renderAction();
+    toast(had ? '已取消预约' : '预约成功，游戏上线后将第一时间通知你');
+  },
+  menu: (button) => (el.menuLayer.hidden ? openMenu(button) : closeMenu()),
+  'choose-root': async () => {
+    const settings = await attempt(() => api.chooseInstallRoot());
+    if (settings) { state.settings = settings; state.modal.keepScroll = true; renderModal(); }
+  },
+  'create-account': async (button) => {
+    button.disabled = true;
+    const me = await attempt(() => api.account.create());
+    button.disabled = false;
+    if (!me) return;
+    state.me = me;
+    toast('账号已创建，可在「我的账号」中查看登录口令');
+    afterSignIn();
+  },
+  'reveal-secret': async () => {
+    const m = state.modal;
+    m.reveal = !m.reveal;
+    m.secret = m.reveal ? await attempt(() => api.account.secret()) : null;
+    renderModal();
+    if (m.reveal) $('#secret-field').type = 'text';
+  },
+  'copy-secret': async () => {
+    const secret = await attempt(() => api.account.secret());
+    if (secret) copy(secret);
+  },
+  logout: async () => {
+    await attempt(() => api.account.logout());
+    state.me = null;
+    renderQuickLinks();
+    openModal({ type: 'account' });
+    toast('已退出登录');
+  },
+};
+
+document.addEventListener('click', async (event) => {
+  if (event.target === el.menuLayer) { closeMenu(); return; }
+  if (event.target === el.modalLayer) { closeModal(); return; }
+  const button = event.target.closest('button');
+  if (!button || button.disabled) return;
+  const d = button.dataset;
+  if (button.closest('.menu')) closeMenu();
+
+  if (d.action && actions[d.action]) { await actions[d.action](button); return; }
+  if (d.select) { select(d.select, { view: 'home' }); return; }
+  if (d.pick) {
+    if (d.pick === state.selected) setView('home');
+    else select(d.pick);
+    return;
+  }
+  if (d.news) { state.newsTab = d.news; renderHome(); $(`[data-news="${d.news}"]`)?.focus(); return; }
+  if (d.banner) {
+    state.banner = Number(d.banner);
+    renderHome();
+    return;
+  }
+  if (d.settingsTab) { state.modal.tab = d.settingsTab; renderModal(); $(`[data-settings-tab="${d.settingsTab}"]`)?.focus(); return; }
+  if (d.speed) {
+    const settings = await attempt(() => api.updateSettings({ speedLimit: Number(d.speed) }));
+    if (settings) { state.settings = settings; state.modal.keepScroll = true; renderModal(); }
+    return;
+  }
+  if (d.filter) { state.modal.filter = d.filter; renderModal(); $(`[data-filter="${d.filter}"]`)?.focus(); return; }
+  if (d.copyRoom) { const room = findRoom(d.copyRoom); if (room) copy(room.owner.nickname); return; }
+  if (d.join) { await joinRoom(d.joinGame, d.join); return; }
+  if (d.deleteRoom) {
+    if (await attempt(() => api.lobby('DELETE', `/v1/rooms/${encodeURIComponent(d.deleteRoom)}`)) !== undefined) {
+      toast('招募已关闭');
+      refreshLobby();
+    }
+  }
+});
+
+el.modal.addEventListener('change', async (event) => {
+  const target = event.target;
+  if (target.dataset.setting) {
+    const settings = await attempt(() => api.updateSettings({ [target.dataset.setting]: target.checked }));
+    if (settings) state.settings = settings;
+    else target.checked = !target.checked;
+    return;
+  }
+  if (target.dataset.notifyOnline) {
+    const list = new Set(state.settings.notifyOnline ?? []);
+    if (target.checked) list.add(target.dataset.notifyOnline); else list.delete(target.dataset.notifyOnline);
+    const settings = await attempt(() => api.updateSettings({ notifyOnline: [...list] }));
+    if (settings) state.settings = settings;
+    else target.checked = !target.checked;
+    return;
+  }
+  if (target.name === 'closeAction') {
+    const settings = await attempt(() => api.updateSettings({ closeAction: target.value }));
+    if (settings) state.settings = settings;
+    return;
+  }
+});
+el.modal.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const data = Object.fromEntries(new FormData(form));
+  const submit = form.querySelector('[type="submit"]');
+  const errorBox = form.querySelector('.form-error');
+  submit.disabled = true;
+  errorBox.hidden = true;
+  try {
+    if (form.id === 'login-form') {
+      state.me = await api.account.login(data.secret);
+      toast('登录成功');
+      afterSignIn();
+    } else if (form.id === 'nickname-form') {
+      state.me = await api.lobby('PUT', '/v1/me', { nickname: data.nickname });
+      renderQuickLinks();
+      renderModal();
+      toast('昵称已保存，下次进入游戏时生效');
+    } else if (form.id === 'room-form') {
+      await api.lobby('POST', `/v1/games/${encodeURIComponent(data.gameId)}/rooms`, { title: data.title, note: data.note });
+      state.lobby.lastFilter = data.gameId;
+      openModal({ type: 'lobby', filter: data.gameId });
+      await refreshLobby();
+      toast('招募已发布');
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      state.me = null;
+      renderQuickLinks();
+      openModal({ type: 'account' });
+      toast('登录已失效，请重新登录');
+      return;
+    }
+    errorBox.textContent = error.message || '暂时无法完成，请重试。';
+    errorBox.hidden = false;
+  } finally {
+    if (submit.isConnected) submit.disabled = false;
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (!el.menuLayer.hidden) { closeMenu(); $('.more-button')?.focus(); return; }
+  if (state.modal) { closeModal(); return; }
+  if (state.view === 'picker') setView('home');
+});
+
+// ---------- 主进程事件 ----------
+api.onGameState((gameId, gameState) => {
+  const before = state.games[gameId]?.state;
+  state.games[gameId] = gameState;
+  if (gameId === state.selected) renderAction();
+  if (before !== gameState.state) {
+    renderSidebar();
+    if (state.view === 'picker') renderPicker();
+    if (gameState.state === 'installed' && ['downloading', 'verifying'].includes(before)) {
+      toast(before === 'verifying' ? `「${game(gameId).name}」校验完成` : `「${game(gameId).name}」已就绪`);
+    }
+    if (state.update.info) renderUpdate();
+  }
+});
+api.onGameRunning((gameId, running) => {
+  if (running) state.running.add(gameId); else state.running.delete(gameId);
+  if (gameId === state.selected) renderAction();
+  if (state.update.info) renderUpdate();
+});
+let outdatedAt = 0;
+window.addEventListener('launcher-outdated', () => {
+  if (Date.now() - outdatedAt < 60_000) return;
+  outdatedAt = Date.now();
+  checkLauncherUpdate({ manual: true });
+});
+api.onGameStatus(({ games }) => {
+  state.lobby.status = new Map(games.map((item) => [item.gameId, item]));
+  renderQuickLinks();
+  renderAction();
+  if (state.modal?.type === 'lobby') { state.modal.keepScroll = true; renderModal(); }
+});
+api.onLauncherUpdateProgress((downloaded, total) => {
+  const u = state.update;
+  if (u.phase !== 'downloading') return;
+  u.downloaded = downloaded;
+  u.total = total ?? null;
+  if (total && downloaded >= total) u.phase = 'installing';
+  renderUpdate();
+});
+// 服务端目录更新后重新渲染（新游戏的安装状态一并取回）。界面尚未初始化时，初始化会直接取到新目录。
+api.onCatalog(async () => {
+  if (!state.catalog.length) return;
+  const next = await api.state();
+  state.catalog = next.catalog;
+  state.games = next.games;
+  if (!game(state.selected)) state.selected = game(next.appConfig.primaryGame) ? next.appConfig.primaryGame : state.catalog[0].id;
+  renderAll();
+  refreshLobby();
+});
+
+api.onDeepLink(openLink);
+
+// ---------- 缩放：屏幕放不下 1280×720 时整体等比缩小 ----------
+function fitToWindow() {
+  const scale = Math.min(1, window.innerWidth / 1280, window.innerHeight / 720);
+  document.documentElement.style.zoom = scale < 0.999 ? String(scale) : '';
+}
+window.addEventListener('resize', fitToWindow);
+fitToWindow();
+
+// ---------- 初始化 ----------
+(async function init() {
+  $('#settings-button').innerHTML = I.gear;
+  $('#minimize-button').innerHTML = I.minimize;
+  $('#close-button').innerHTML = I.close;
+  const info = await api.state();
+  state.info = info;
+  state.catalog = info.catalog;
+  state.games = info.games;
+  state.settings = info.settings;
+  state.running = new Set(info.running);
+  state.selected = game(info.settings.selectedGame) ? info.settings.selectedGame : info.appConfig.primaryGame;
+  document.body.classList.toggle('mac', info.platform === 'darwin');
+  renderAll();
+  el.home.classList.add('entering');
+  refreshLobby();
+  // 启动几秒后在后台检查启动器更新。
+  setTimeout(() => checkLauncherUpdate(), 4000);
+  // 第一次使用时自动创建账号：所有游戏都用这个账号的玩家 ID 和昵称，玩家什么都不用做。
+  state.me = info.signedIn ? await api.account.me().catch(() => null) : null;
+  if (!state.me && !(await api.account.secret())) state.me = await api.account.create().catch(() => null);
+  renderQuickLinks();
+  if (info.pendingLink) openLink(info.pendingLink);
+})();

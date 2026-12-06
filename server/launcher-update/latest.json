@@ -1,0 +1,11 @@
+{
+  "version": "1.0.5",
+  "notes": "首页显示在线人数；可在 设置→通知 中订阅「有玩家开始玩」提醒；旧版启动器会被提示更新",
+  "pub_date": "2026-12-06T13:19:47Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "DJMLauncher_1.0.5_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTmJXRldNejZWSEMxdFREWUdKVVlac0VsRHQyWitxVHBJT2tHYS96cDlLV0pCaEI5YlBUT09yYWpxb0N4Nk1GcnplVVNnbTE0VzBsdkFYZ09YMExLRUFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTYzMTg3CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC41X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjAuNQo1VVlzRUZjWTdWU3I2TFNPenNGamN2Y0dXdThTd01zamZlRGRLTmF5K2xJYjhxaElnU0ZUdFltYnZJQkJndjJwUlBJbFVjelhsYzBTWG1ZdVdKajFEQT09Cg=="
+    }
+  }
+}

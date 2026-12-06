@@ -1,0 +1,504 @@
+openapi: 3.1.1
+info:
+  title: 电警喵启动器 API
+  version: 0.7.0
+  description: >-
+    Launcher service: game catalog, install manifests and downloads, developer
+    publishing, launcher self-update, unified player accounts (player ID +
+    nickname, login tickets for games), and the team lobby (live rooms reported
+    by game servers, joinable from the launcher, plus recruitment posts).
+paths:
+  /v1/accounts:
+    post:
+      operationId: createAccount
+      summary: Create an account; the launcher does this silently on first start
+      description: >-
+        Assigns a permanent 8-digit player ID and a nickname (the requested one,
+        or 玩家<last 6 digits>). Only the verifier of the generated login secret
+        is stored; the launcher keeps the secret in the system credential store.
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {nickname: {$ref: '#/components/schemas/Nickname'}}}
+      responses:
+        '201':
+          description: Profile and generated login secret
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Profile'
+                  - {type: object, required: [loginSecret], properties: {loginSecret: {type: string}}}
+        '409': {description: Nickname already taken}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/me:
+    get:
+      operationId: getProfile
+      summary: The signed-in player's profile
+      security: [{loginSecret: []}]
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Profile'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: renamePlayer
+      summary: Change the nickname (unique across the platform, case-insensitive)
+      security: [{loginSecret: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [nickname], properties: {nickname: {$ref: '#/components/schemas/Nickname'}}}
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Profile'}
+        '409': {description: Nickname already taken}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/games/{gameId}/tickets:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    post:
+      operationId: issueTicket
+      summary: Issue a login ticket for a game (the launcher passes it to the game as DJM_TICKET)
+      description: >-
+        Ticket = base64url(payload) "." base64url(Ed25519 signature of the payload
+        segment). Payload JSON: {v: 1, pid, nick, game, exp (Unix seconds)}. Valid
+        for 12 hours and reusable within that time.
+      security: [{loginSecret: []}]
+      responses:
+        '201':
+          description: Ticket
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/Profile'
+                  - type: object
+                    required: [ticket, expiresAt]
+                    properties:
+                      ticket: {type: string}
+                      expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/tickets/key:
+    get:
+      operationId: getTicketKey
+      summary: Platform public key for verifying tickets offline
+      responses:
+        '200':
+          description: Ed25519 public key
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [algorithm, publicKey, pem]
+                properties:
+                  algorithm: {const: Ed25519}
+                  publicKey: {type: string, description: Raw 32-byte key, base64}
+                  pem: {type: string, description: SPKI PEM}
+  /v1/tickets/verify:
+    post:
+      operationId: verifyTicket
+      summary: Verify a ticket for a game (for game servers that do not verify offline)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket, gameId]
+              properties: {ticket: {type: string}, gameId: {type: string}}
+      responses:
+        '200':
+          description: Valid ticket
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [playerId, nickname, gameId, expiresAt]
+                properties:
+                  playerId: {type: string}
+                  nickname: {type: string}
+                  gameId: {type: string}
+                  expiresAt: {type: string, format: date-time}
+        '401': {description: Invalid, expired, or issued for another game}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/game-status:
+    get:
+      operationId: listGameStatus
+      summary: Room count, players in live rooms and players online for each catalog game
+      description: Authorization is optional; with it, lastOnlineAt leaves out the caller's own session.
+      responses:
+        '200':
+          description: One row per catalog game
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [gameId, rooms, players, online, lastOnlineAt]
+                  properties:
+                    gameId: {type: string}
+                    rooms: {type: integer, minimum: 0, description: Live rooms plus recruitment posts}
+                    players: {type: ['integer', 'null'], description: Players in live rooms; null when the game reports no rooms}
+                    online: {type: integer, minimum: 0, description: Players running the game from the launcher}
+                    lastOnlineAt: {type: ['string', 'null'], format: date-time, description: When the most recent other player started playing; null when nobody else is online}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/me/presence:
+    put:
+      operationId: reportPresence
+      summary: The games this launcher is running (full list; empty means offline). Sent every 60 s; expires after 150 s.
+      security: [{loginSecret: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [games]
+              properties:
+                games: {type: array, maxItems: 8, items: {type: string}}
+      responses:
+        '204': {description: Recorded}
+        '401': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/games/{gameId}/rooms:
+    parameters:
+      - $ref: '#/components/parameters/GameId'
+    get:
+      operationId: listRooms
+      summary: Live rooms reported by game servers, then recruitment posts (newest first)
+      responses:
+        '200':
+          description: Rooms
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  oneOf:
+                    - $ref: '#/components/schemas/LiveRoom'
+                    - $ref: '#/components/schemas/Post'
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createPost
+      summary: Publish a recruitment post; other players contact the poster by nickname
+      security: [{loginSecret: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: {type: string, minLength: 1, maxLength: 40}
+                note: {type: string, maxLength: 120}
+      responses:
+        '201':
+          description: Published post
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Post'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/games/{gameId}/package:
+    parameters:
+      - $ref: '#/components/parameters/GameId'
+    get:
+      operationId: getGamePackage
+      summary: Get the install manifest of a released game
+      description: >-
+        Lists every file of the current game version with its size and SHA-256.
+        The launcher downloads only files whose hash differs from the local copy,
+        so the same manifest drives install, update and repair. File URLs accept
+        HTTP Range requests for resuming. A file URL may be absolute when the
+        files are served by the game's own download site.
+      responses:
+        '200':
+          description: Install manifest
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PackageManifest'}
+        '404':
+          description: The game is not released for download
+          content:
+            application/json:
+              schema: {type: object, required: [message], properties: {message: {type: string}}}
+        '502':
+          description: The game's release source is unreachable or failed verification
+          content:
+            application/json:
+              schema: {type: object, required: [message], properties: {message: {type: string}}}
+  /v1/launcher/update/{target}/{arch}/{current_version}:
+    parameters:
+      - name: target
+        in: path
+        required: true
+        description: Operating system reported by tauri-plugin-updater, for example `windows`.
+        schema: {type: string}
+      - name: arch
+        in: path
+        required: true
+        description: CPU architecture reported by tauri-plugin-updater, for example `x86_64`.
+        schema: {type: string}
+      - name: current_version
+        in: path
+        required: true
+        description: Version of the running launcher.
+        schema: {type: string, pattern: '^\d+(\.\d+)*$'}
+    get:
+      operationId: checkLauncherUpdate
+      summary: Check for a newer launcher version (tauri-plugin-updater dynamic server)
+      description: >-
+        Reads latest.json from the server's launcher update directory. When its
+        version is greater than current_version (numeric, dot-separated compare)
+        and it has an entry for `<target>-<arch>`, returns the release in the
+        Tauri updater format. The signature is the minisign signature of the
+        installer, verified by the launcher with its built-in public key.
+      responses:
+        '200':
+          description: A newer launcher version is available
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LauncherUpdate'}
+        '204': {description: The launcher is up to date, or there is no build for this platform}
+        '400': {$ref: '#/components/responses/Error'}
+  /launcher/{file}:
+    parameters:
+      - name: file
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      operationId: downloadLauncherInstaller
+      summary: Download a launcher installer listed in latest.json
+      description: Accepts HTTP Range requests for resuming. Only files listed in latest.json are served.
+      responses:
+        '200':
+          description: Installer
+          content:
+            application/octet-stream: {}
+        '206':
+          description: Requested byte range of the installer
+          content:
+            application/octet-stream: {}
+        '404': {$ref: '#/components/responses/Error'}
+        '416': {description: Range not satisfiable}
+  /v1/catalog:
+    get:
+      operationId: getCatalog
+      summary: Game catalog shown by the launcher (built-in games plus games published by developers)
+      description: >-
+        Entries follow shared/catalog.json. Images of published games are given as /assets/<sha256>.<webp|png|jpg>;
+        the client downloads, verifies and caches them.
+      responses:
+        '200':
+          description: Catalog entries
+          content:
+            application/json:
+              schema: {type: array, items: {type: object}}
+  /v1/dev/me:
+    get:
+      operationId: getDeveloper
+      summary: Developer name and published games (Authorization Bearer publish key)
+      security: [{publishKey: []}]
+      responses:
+        '200': {description: Developer status}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/dev/missing:
+    post:
+      operationId: listMissingBlobs
+      summary: Return the hashes of files the server does not have yet
+      security: [{publishKey: []}]
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {files: {type: array, items: {type: object, properties: {sha256: {type: string}, size: {type: integer}}}}}}
+      responses:
+        '200': {description: '{missing: [sha256]}'}
+  /v1/dev/blobs/{sha256}:
+    put:
+      operationId: uploadBlob
+      summary: Upload a file's raw bytes; the server checks the hash. Content-Length is required, at most 4 GB.
+      security: [{publishKey: []}]
+      parameters: [{name: sha256, in: path, required: true, schema: {type: string, pattern: '^[0-9a-f]{64}$'}}]
+      responses:
+        '200': {description: '{stored: boolean}'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/dev/games/{gameId}/catalog:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    put:
+      operationId: putGameCatalog
+      summary: Create or update the store entry of a developer's game; image fields hold uploaded image hashes
+      security: [{publishKey: []}]
+      responses:
+        '200': {description: Public catalog entry}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/dev/games/{gameId}/releases:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    post:
+      operationId: publishRelease
+      summary: Publish a version whose files have all been uploaded; the version must be greater than the current one
+      security: [{publishKey: []}]
+      responses:
+        '201': {description: Published}
+        '409': {description: Version not greater, or files missing}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/dev/games/{gameId}/rooms:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    put:
+      operationId: reportRooms
+      summary: Replace the live rooms of one game server; rooms disappear 90 s after the last report
+      description: >-
+        The publish key must own the game or be granted it by the platform
+        (server/admin.cjs grant). Report every 30 seconds.
+      security: [{publishKey: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rooms]
+              properties:
+                server: {type: string, pattern: '^[A-Za-z0-9_.:-]{1,64}$', default: default}
+                rooms:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: object
+                    required: [id, title, players, maxPlayers]
+                    properties:
+                      id: {$ref: '#/components/schemas/RoomId'}
+                      title: {type: string, minLength: 1, maxLength: 40}
+                      players: {type: integer, minimum: 0}
+                      maxPlayers: {type: integer, minimum: 1, maximum: 1000}
+                      status: {enum: [waiting, playing], default: waiting}
+                      joinable: {type: boolean, description: Defaults to status == waiting}
+                      note: {type: string, maxLength: 80}
+      responses:
+        '200': {description: '{accepted, ttlSeconds}'}
+        '403': {description: The key may not report rooms for this game}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/rooms/{roomId}:
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema: {type: string}
+    delete:
+      operationId: deletePost
+      summary: Remove a recruitment post of the signed-in player
+      security:
+        - loginSecret: []
+      responses:
+        '204': {description: Room removed}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    publishKey:
+      type: http
+      scheme: bearer
+      description: Developer publish key (djm_…), issued by the platform.
+    loginSecret:
+      type: http
+      scheme: bearer
+      description: Generated login secret. Entering it on another computer signs in to the same account.
+  parameters:
+    GameId:
+      name: gameId
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    Error:
+      description: Request could not be completed
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [message]
+            properties:
+              message: {type: string}
+  schemas:
+    LauncherUpdate:
+      type: object
+      required: [version, url, signature]
+      properties:
+        version: {type: string, description: New launcher version}
+        notes: {type: string, description: Release notes shown in the update prompt}
+        pub_date: {type: string, format: date-time}
+        url: {type: string, format: uri, description: Absolute URL of the NSIS installer}
+        signature: {type: string, description: Contents of the installer's .sig file (minisign, base64)}
+    Nickname:
+      type: string
+      minLength: 1
+      maxLength: 12
+      description: Unique across the platform (case-insensitive); whitespace runs collapse to one space.
+    Profile:
+      type: object
+      required: [playerId, nickname]
+      properties:
+        playerId: {type: string, pattern: '^\d{8}$', description: Permanent player ID; game servers key accounts on it}
+        nickname: {$ref: '#/components/schemas/Nickname'}
+    RoomId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,64}$'
+      description: Passed to the game as DJM_JOIN when a player joins from the lobby.
+    PackageManifest:
+      type: object
+      required: [gameId, version, exe, files]
+      properties:
+        gameId: {type: string}
+        version: {type: string}
+        exe: {type: string, description: Path of the program to start, relative to the install folder.}
+        args:
+          type: array
+          maxItems: 32
+          items: {type: string}
+          description: Command-line arguments the launcher passes to the program.
+        build: {type: integer, description: Build number from the game's own release site, when it has one.}
+        notes:
+          type: array
+          items: {type: string}
+          description: Release notes of this version, when the release source provides them.
+        files:
+          type: array
+          items:
+            type: object
+            required: [path, size, sha256, url]
+            properties:
+              path: {type: string, description: Relative path inside the install folder.}
+              size: {type: integer, minimum: 0}
+              sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+              url: {type: string, description: Download URL, absolute or relative to the server.}
+    LiveRoom:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, players, maxPlayers, status, joinable]
+      properties:
+        kind: {const: live}
+        roomId: {$ref: '#/components/schemas/RoomId'}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time, description: Time of the last report}
+        players: {type: integer}
+        maxPlayers: {type: integer}
+        status: {enum: [waiting, playing]}
+        joinable: {type: boolean}
+    Post:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, owner]
+      properties:
+        kind: {const: post}
+        roomId: {type: string}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time}
+        owner: {$ref: '#/components/schemas/Profile'}

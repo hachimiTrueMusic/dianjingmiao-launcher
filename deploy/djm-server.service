@@ -1,0 +1,33 @@
+# 电警喵启动器服务端。由 scripts/deploy-server.sh 安装到 /etc/systemd/system/。
+[Unit]
+Description=电警喵启动器服务端 (djm.pheobe.net:9443)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=djm
+Group=djm
+WorkingDirectory=/opt/djm
+ExecStart=/opt/node/bin/node --disable-warning=ExperimentalWarning server/lobby-server.cjs --lan
+Environment=LAUNCHER_PORT=9443
+Environment=LAUNCHER_DATA=/var/lib/djm
+Environment=LAUNCHER_UPDATE_DIR=/var/lib/djm/launcher-update
+Environment=LAUNCHER_PUBLIC_URL=https://djm.pheobe.net:9443
+# 低于此版本的启动器不能使用账号接口（返回 426，界面提示更新）。
+Environment=LAUNCHER_MIN_VERSION=1.0.5
+Environment=LAUNCHER_TLS_CERT=/var/lib/djm/tls/cert.pem
+Environment=LAUNCHER_TLS_KEY=/var/lib/djm/tls/key.pem
+Restart=always
+RestartSec=3
+# 加固：只能写数据目录。
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/djm
+CapabilityBoundingSet=
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

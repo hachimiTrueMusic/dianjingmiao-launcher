@@ -1,0 +1,22 @@
+{
+  "name": "dianjingmiao-launcher",
+  "version": "1.0.5",
+  "private": true,
+  "description": "电警喵游戏启动器（Tauri 客户端 + Node 服务端）",
+  "scripts": {
+    "dev": "node scripts/dev.cjs",
+    "tauri": "tauri",
+    "build": "node scripts/build.cjs",
+    "server": "node server/lobby-server.cjs",
+    "server:lan": "node server/lobby-server.cjs --lan",
+    "version:launcher": "node scripts/set-launcher-version.cjs",
+    "release:launcher": "node scripts/release-launcher.cjs",
+    "test": "node --test \"test/*.test.cjs\" && cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}
