@@ -37,10 +37,11 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 | `src-tauri/src/lib.rs` | 客户端主体：单实例、无边框窗口、托盘、关闭行为、启动游戏、大厅代理、登录口令、命令接口 |
 | `src-tauri/src/installer.rs` | 安装管理：断点续传、限速、逐文件 SHA-256、增量更新、校验修复、卸载 |
 | `src-tauri/src/settings.rs` | 分发配置 `config/app.json` + 用户设置 `settings.json` |
+| `src-tauri/src/cloud_save.rs` | 云存档：存档范围、指纹、DJMSAVE1 归档、用云端存档替换本地（先备份）、北京时间、`/v1/me/saves` 接口 |
 | `src-tauri/src/launcher_update.rs` | 启动器自更新（`tauri-plugin-updater`），更新地址由服务地址在运行时拼出 |
 | `src-tauri/capabilities/` | 权限：主窗口只开放自定义命令与拖动；游戏窗口没有任何权限 |
 | `ui/` | 启动器界面；`ui/bridge.js` 是界面调用后台的唯一入口 |
-| `server/` | 服务端（不随客户端分发）：统一账号与登录票据（`lobby.cjs`、`tickets.cjs`）、组队大厅与实时房间（`live-rooms.cjs`）、开发者发布与游戏目录、安装包清单与下载（`dev-store.cjs`，支持 Range）、管理命令（`admin.cjs`）、启动器更新 |
+| `server/` | 服务端（不随客户端分发）：统一账号与登录票据（`lobby.cjs`、`tickets.cjs`）、组队大厅与实时房间（`live-rooms.cjs`）、云存档（`cloud-saves.cjs`）、开发者发布与游戏目录、安装包清单与下载（`dev-store.cjs`，支持 Range）、管理命令（`admin.cjs`）、启动器更新 |
 | `tools/djm-publish.cjs` | 开发者发布工具（单文件，线上地址 `/tools/djm-publish.cjs`） |
 | `deploy/` | 服务端的 systemd 单元 |
 | `server/launcher-update/` | 启动器更新目录：`latest.json` + 签名的安装包，由 `npm run release:launcher` 写入 |
@@ -58,6 +59,7 @@ npm run release:launcher -- --notes "…"   # 构建、签名并发布启动器�
 | 安装清单 | `GET /v1/games/{id}/package` 驱动安装、更新、校验；清单来自开发者发布的版本，文件按 SHA-256 内容寻址 |
 | 下载 | 逐文件下载 + SHA-256 比对，只下载变化文件；`.part` 断点续传、限速 |
 | 路径安全 | 安装、卸载、启动、读取游戏文件前均校验路径在安装目录内；只处理带 `.launcher` 记录的目录，卸载时保留游戏自己生成的文件 |
+| 云存档（进阶） | 版本声明 `saves` → 安装时写入 `.launcher/saves.json`；启动前比对指纹，不一致时界面让玩家按北京时间选择；退出后带 `base` 指纹上传，多设备冲突时服务端 409；服务端 `server/cloud-saves.cjs` 存于 `<数据目录>/saves/<玩家ID>/<游戏ID>/`，保留 3 份 |
 | 启动游戏 | 原生程序用 `Command::spawn`（附带清单中的 `args`）；网页游戏在独立窗口经 `djm-game://` 协议只读本游戏目录；游戏退出后按设置弹回启动器 |
 
 ## 开发调试

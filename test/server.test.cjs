@@ -29,7 +29,7 @@ function tmp(t) {
 }
 
 // 测试用游戏：开发者在服务端启动前发布商店条目（游戏目录里出现 id），files 给出时同时发布 1.0.0（第一个文件为启动程序）。
-async function seedGame(dataDir, { id = 'demo', files } = {}) {
+async function seedGame(dataDir, { id = 'demo', files, saves } = {}) {
   const { createDevStore } = require('../server/dev-store.cjs');
   const store = createDevStore({ dataDir });
   const developer = store.authenticate(`Bearer ${store.addDeveloper(`游戏方 ${id}`)}`);
@@ -40,7 +40,7 @@ async function seedGame(dataDir, { id = 'demo', files } = {}) {
   if (files) {
     for (const bytes of Object.values(files)) await put(bytes);
     store.publish(developer, id, {
-      version: '1.0.0', exe: Object.keys(files)[0],
+      version: '1.0.0', exe: Object.keys(files)[0], saves,
       files: Object.entries(files).map(([path, bytes]) => ({ path, size: bytes.length, sha256: sha256(bytes) })),
     });
   }
@@ -460,4 +460,125 @@ test('HTTPS：HTTP/2 与 HTTP/1.1 都可用，HTTP/2 支持 Range', async (t) =>
     https.get(`${origin}/v1/catalog`, { ca }, (res) => { res.resume(); resolve(`${res.httpVersion} ${res.statusCode}`); }).on('error', reject);
   });
   assert.equal(http1, '1.1 200');
+});
+
+// ---------- 云存档 ----------
+
+// DJMSAVE1 归档（与启动器 src-tauri/src/cloud_save.rs 相同的格式）。
+function saveArchive(files, modifiedAt = '2026-12-01T20:31:05+08:00') {
+  const entries = Object.entries(files).map(([path, text]) => ({ path, bytes: Buffer.from(text) }));
+  const header = { v: 1, modifiedAt, files: entries.map(({ path, bytes }) => ({ path, size: bytes.length, sha256: sha256(bytes), modifiedAt })) };
+  return Buffer.concat([Buffer.from('DJMSAVE1\n'), Buffer.from(JSON.stringify(header)), Buffer.from('\n'), ...entries.map((e) => e.bytes)]);
+}
+
+test('云存档：版本声明存档位置，校验占位符与 include', async (t) => {
+  const dataDir = tmp(t);
+  const { createDevStore } = require('../server/dev-store.cjs');
+  const token = createDevStore({ dataDir }).addDeveloper('小王');
+  const server = await startServer({ database: ':memory:', dataDir });
+  t.after(() => server.close());
+  const exe = Buffer.from('MZ');
+  await fetch(`${server.url}/v1/dev/blobs/${sha256(exe)}`, { method: 'PUT', body: exe, headers: { Authorization: `Bearer ${token}` } });
+  const release = (version, saves) => call(server, '/v1/dev/games/save-game/releases', {
+    method: 'POST', secret: token, body: { version, exe: 'G.exe', files: [{ path: 'G.exe', size: 2, sha256: sha256(exe) }], saves },
+  });
+  for (const bad of [{ root: 'C:/Users/x' }, { root: '{appdata}/../x' }, { root: '{temp}/x' }, { root: '{install}' }, { root: '{appdata}/G', include: ['../x'] }]) {
+    assert.equal((await release('1.0.0', bad)).status, 400, JSON.stringify(bad));
+  }
+  const ok = await json(await release('1.0.0', { root: '{appdata}/我的游戏', include: ['saves', '*.cfg'], exclude: ['logs'] }));
+  assert.equal(ok.status, 201);
+  assert.equal(ok.body.cloudSave, true);
+  const manifest = (await json(await call(server, '/v1/games/save-game/package'))).body;
+  assert.deepEqual(manifest.saves, { root: '{appdata}/我的游戏', include: ['saves', '*.cfg'], exclude: ['logs'] });
+  assert.equal((await release('1.0.1', { root: '{install}', include: ['saves'] })).status, 201);
+  // 新版本不再声明时，清单里也没有。
+  assert.equal((await release('1.0.2')).status, 201);
+  assert.equal((await json(await call(server, '/v1/games/save-game/package'))).body.saves, undefined);
+});
+
+test('云存档：上传、北京时间、多设备冲突、历史、下载与删除', async (t) => {
+  const files = { 'Game.exe': Buffer.from('MZ') };
+  const dataDir = await seedGame(tmp(t), { id: 'demo', files, saves: { root: '{appdata}/Demo' } });
+  await seedGame(dataDir, { id: 'plain', files });
+  const server = await startServer({ database: ':memory:', dataDir });
+  t.after(() => server.close());
+  const { loginSecret: secret } = (await json(await call(server, '/v1/accounts', { method: 'POST' }))).body;
+  const { loginSecret: otherSecret } = (await json(await call(server, '/v1/accounts', { method: 'POST' }))).body;
+  const upload = (archive, base, key = secret, game = 'demo') => fetch(`${server.url}/v1/me/saves/${game}?base=${base}&device=${encodeURIComponent('客厅电脑')}`, {
+    method: 'PUT', body: archive, headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/octet-stream' },
+  });
+
+  assert.equal((await call(server, '/v1/me/saves')).status, 401);
+  assert.deepEqual((await json(await call(server, '/v1/me/saves', { secret }))).body, { saves: [] });
+  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret }))).body, { current: null, history: [] });
+  assert.equal((await call(server, '/v1/me/saves/nope', { secret })).status, 404);
+
+  // 没有声明存档的游戏不能上传；格式错误、缺少 base 被拒绝。
+  const first = saveArchive({ 'slot1.sav': 'level 1', 'cfg/options.ini': 'vol=3' });
+  assert.equal((await upload(first, 'none', secret, 'plain')).status, 403);
+  assert.equal((await upload(Buffer.from('garbage'), 'none')).status, 400);
+  assert.equal((await upload(first, '')).status, 400);
+  const tampered = Buffer.from(first);
+  tampered[tampered.length - 1] ^= 1;
+  assert.equal((await upload(tampered, 'none')).status, 400);
+  assert.equal((await upload(saveArchive({ '../evil': 'x' }), 'none')).status, 400);
+
+  const created = await json(await upload(first, 'none'));
+  assert.equal(created.status, 201);
+  const meta = created.body;
+  assert.equal(meta.files, 2);
+  assert.equal(meta.device, '客厅电脑');
+  assert.equal(meta.modifiedAt, '2026-12-01T20:31:05+08:00');
+  assert.match(meta.uploadedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/);
+  // 北京时间 = UTC + 8 小时。
+  assert.ok(Math.abs(Date.parse(meta.uploadedAt) - Date.now()) < 5000);
+  assert.equal(new Date(Date.parse(meta.uploadedAt) + 8 * 3600_000).toISOString().slice(11, 19), meta.uploadedAt.slice(11, 19));
+  // 指纹只取决于路径和内容（顺序无关）。
+  const { fingerprint } = require('../server/cloud-saves.cjs');
+  assert.equal(meta.fingerprint, fingerprint([{ path: 'cfg/options.ini', sha256: sha256('vol=3') }, { path: 'slot1.sav', sha256: sha256('level 1') }]));
+
+  // 别的玩家看不到。
+  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret: otherSecret }))).body, { current: null, history: [] });
+
+  // 另一台设备以过时的 base 上传：409，并告诉它云端现在的存档。
+  const stale = await json(await upload(saveArchive({ 'slot1.sav': 'level 9' }), 'none'));
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.current.fingerprint, meta.fingerprint);
+  // 内容没变：200，不产生新历史。
+  assert.equal((await upload(saveArchive({ 'cfg/options.ini': 'vol=3', 'slot1.sav': 'level 1' }), meta.fingerprint)).status, 200);
+
+  // 连续上传，只保留 3 份。
+  let base = meta.fingerprint;
+  for (const level of [2, 3, 4]) {
+    const next = await json(await upload(saveArchive({ 'slot1.sav': `level ${level}` }, `2026-12-0${level}T08:00:00+08:00`), base));
+    assert.equal(next.status, 201);
+    base = next.body.fingerprint;
+  }
+  const state = (await json(await call(server, '/v1/me/saves/demo', { secret }))).body;
+  assert.equal(state.current.fingerprint, base);
+  assert.equal(state.current.modifiedAt, '2026-12-04T08:00:00+08:00');
+  assert.equal(state.history.length, 2);
+  assert.deepEqual((await json(await call(server, '/v1/me/saves', { secret }))).body.saves.map((s) => s.gameId), ['demo']);
+
+  // 下载当前存档与历史存档；电脑时钟超前时，修改时间不晚于上传时间。
+  const data = await call(server, '/v1/me/saves/demo/data', { secret });
+  assert.equal(data.status, 200);
+  assert.equal(data.headers.get('x-djm-save-fingerprint'), base);
+  assert.deepEqual(Buffer.from(await data.arrayBuffer()), saveArchive({ 'slot1.sav': 'level 4' }, '2026-12-04T08:00:00+08:00'));
+  const old = await call(server, `/v1/me/saves/demo/data?sha256=${state.history[1].sha256}`, { secret });
+  assert.equal(old.status, 200);
+  assert.equal((await call(server, `/v1/me/saves/demo/data?sha256=${meta.sha256}`, { secret })).status, 404);
+  const future = await json(await upload(saveArchive({ 'slot1.sav': 'level 5' }, '2099-01-01T00:00:00+08:00'), base));
+  assert.equal(future.body.modifiedAt, future.body.uploadedAt);
+
+  assert.equal((await call(server, '/v1/me/saves/demo', { method: 'DELETE', secret })).status, 204);
+  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret }))).body, { current: null, history: [] });
+  assert.equal((await call(server, '/v1/me/saves/demo/data', { secret })).status, 404);
+});
+
+test('云存档：旧版启动器收到 426', async (t) => {
+  const server = await startServer({ database: ':memory:', dataDir: await seedGame(tmp(t)), minLauncherVersion: '1.0.7' });
+  t.after(() => server.close());
+  assert.equal((await call(server, '/v1/me/saves', { headers: { 'X-DJM-Launcher': '1.0.6' } })).status, 426);
+  assert.equal((await call(server, '/v1/me/saves', { headers: { 'X-DJM-Launcher': '1.0.7' } })).status, 401);
 });

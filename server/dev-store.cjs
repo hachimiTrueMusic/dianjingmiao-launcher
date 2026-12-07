@@ -13,6 +13,7 @@ const { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync,
 const { join } = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
+const { validateSaves } = require('./cloud-saves.cjs');
 
 // 清单路径：相对、以 / 分隔、无 . 和 ..，且不能写入启动器的记录目录。
 function safePath(path) {
@@ -334,7 +335,7 @@ function createDevStore({ dataDir }) {
 
   function validateRelease(input, current) {
     if (!input || typeof input !== 'object') throw fail(400, '版本信息需要 JSON 对象。');
-    const { version, exe, args = [], notes = [], files } = input;
+    const { version, exe, args = [], notes = [], files, saves } = input;
     if (typeof version !== 'string' || !VERSION.test(version)) throw fail(400, 'version 格式应为 1.2.3。');
     if (current && compareVersions(version, current.version) <= 0) throw fail(409, `新版本号必须大于当前版本 ${current.version}。`);
     if (!safePath(exe)) throw fail(400, 'exe 必须是安装目录内的相对路径。');
@@ -366,6 +367,8 @@ function createDevStore({ dataDir }) {
     return {
       version, exe: files.find((f) => f.path.toLowerCase() === exe.toLowerCase()).path, args, notes,
       files: files.map(({ path, size, sha256 }) => ({ path, size, sha256 })),
+      // 云存档位置（可选），见 cloud-saves.cjs。
+      ...(saves ? { saves: validateSaves(saves) } : {}),
       publishedAt: new Date().toISOString(),
     };
   }
@@ -375,7 +378,7 @@ function createDevStore({ dataDir }) {
     const release = validateRelease(input, game.release);
     saveGame({ ...game, release, updatedAt: release.publishedAt });
     collectGarbage();
-    return { gameId: id, version: release.version, files: release.files.length, listed: Boolean(game.catalog && !game.catalog.hidden) };
+    return { gameId: id, version: release.version, files: release.files.length, listed: Boolean(game.catalog && !game.catalog.hidden), cloudSave: Boolean(release.saves) };
   }
 
   function status(developer) {
@@ -383,6 +386,7 @@ function createDevStore({ dataDir }) {
       id: g.id,
       listed: Boolean(g.catalog && !g.catalog.hidden),
       version: g.release?.version ?? null,
+      cloudSave: Boolean(g.release?.saves),
       publishedAt: g.release?.publishedAt ?? null,
     }));
   }
@@ -393,6 +397,7 @@ function createDevStore({ dataDir }) {
     if (!release) return null;
     return {
       gameId: id, version: release.version, exe: release.exe, args: release.args, notes: release.notes,
+      ...(release.saves ? { saves: release.saves } : {}),
       files: release.files.map((f) => ({ ...f, url: `/blobs/${f.sha256}` })),
     };
   }
@@ -400,6 +405,7 @@ function createDevStore({ dataDir }) {
   return {
     addDeveloper, removeDeveloper, authenticate, canServe, grant, putBlob, missingBlobs, blobFile, assetFile, putCatalog, publish,
     status, manifest, catalogEntries, collectGarbage, has: (id) => games.has(id),
+    savesOf: (id) => games.get(id)?.release?.saves ?? null,
   };
 }
 

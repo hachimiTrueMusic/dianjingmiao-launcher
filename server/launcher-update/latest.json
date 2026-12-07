@@ -1,11 +1,11 @@
 {
-  "version": "1.0.6",
-  "notes": "所有游戏改为从服务器获取，启动器不再内置游戏",
-  "pub_date": "2026-12-06T15:33:39Z",
+  "version": "1.0.7",
+  "notes": "新增云存档（进阶功能，默认开启）：退出游戏后自动把存档备份到云端，换电脑也能继续进度。；开始游戏前，本地存档与云端备份不一致时，可按最后修改时间（北京时间）选择使用哪一份；替换前会先备份本地存档。；设置新增「云存档」页：查看各游戏的本地与云端时间、立即备份、打开存档目录或删除云端备份。",
+  "pub_date": "2026-12-07T12:06:14Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "DJMLauncher_1.0.6_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlpSSkdEcUdoY1NoU2tNZ3JXeXc1S3pHZVB6YW0wSzVGbXl4bEUxL0I4NWhCOUIyWkV3SHdjTW1hUnhVQ3BSaThjYlcyRktPeVNIMnJTZXpWZmlaSmdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NTcxMjE5CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC42X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjAuNgpzckVDS1lrb1R1ZEdVK3JkYVhQUzl6UkNjZWF6Tkp4SFNPU3l1OHoxM0RWYysyWTZ3bGh3U09RdnRGT3NqZVNRMHRqcTJFUUZwaS9teFZXZVVXbThCZz09Cg=="
+      "url": "DJMLauncher_1.0.7_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlhvT3lyRjZyR2kvZmRlRnBZSm9ZQTJ4T0dIWGxDdmdNOEhYVjA1cGtyR0ExWVMzY1FicUZRUENhR0IrVDVaNUJLSURNT3J0T0pGOVFjczNoUVhIeXdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjQ1MTc0CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC43X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjAuNwpWeEZ1TisvdG5rUFhBd0haSHdoQmNnUWZBVWIwTDI0T1FnK0JCRXlQbzc0bDVPM05TT2luN1hNejU5VU9LaHltNHlyS3VFWGVPUUxCME93bzJqc3JDUT09Cg=="
     }
   }
 }

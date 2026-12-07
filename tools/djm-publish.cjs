@@ -177,6 +177,7 @@ async function cmdRelease(version, notes, dryRun) {
   console.log(`正在计算 ${entries.length} 个文件的哈希…`);
   const files = await hashAll(entries);
   console.log(`版本 ${version}：${files.length} 个文件，共 ${mb(files.reduce((n, f) => n + f.size, 0))}，启动 ${config.exe} ${(config.args ?? []).join(' ')}`);
+  if (config.saves) console.log(`云存档：${config.saves.root}${config.saves.include?.length ? `（包含 ${config.saves.include.join('、')}）` : ''}`);
   if (dryRun) {
     for (const f of files) console.log(`  ${f.path}  ${f.size}`);
     console.log('（--dry-run：没有上传）');
@@ -185,9 +186,10 @@ async function cmdRelease(version, notes, dryRun) {
   await upload(config, files);
   const result = await request(config, 'POST', `/v1/dev/games/${encodeURIComponent(config.game)}/releases`, {
     version, exe: config.exe, args: config.args ?? [], notes,
+    ...(config.saves ? { saves: config.saves } : {}),
     files: files.map(({ path, size, sha256 }) => ({ path, size, sha256 })),
   });
-  console.log(`已发布 ${result.gameId} ${result.version}（${result.files} 个文件）。玩家打开启动器或点「开始游戏」时会提示更新。`);
+  console.log(`已发布 ${result.gameId} ${result.version}（${result.files} 个文件${result.cloudSave ? '，已开启云存档' : ''}）。玩家打开启动器或点「开始游戏」时会提示更新。`);
   if (!result.listed) console.log('提示：还没有商店条目，玩家看不到这个游戏。运行 node djm-publish.cjs store 上传。');
 }
 
@@ -197,7 +199,7 @@ async function cmdStatus() {
   console.log(`开发者：${me.developer}`);
   if (!me.games.length) console.log('还没有游戏。');
   for (const g of me.games) {
-    console.log(`  ${g.id}  ${g.version ? `v${g.version}（${g.publishedAt.slice(0, 16).replace('T', ' ')} UTC）` : '未发布版本'}  ${g.listed ? '已在商店显示' : '未在商店显示'}`);
+    console.log(`  ${g.id}  ${g.version ? `v${g.version}（${g.publishedAt.slice(0, 16).replace('T', ' ')} UTC）` : '未发布版本'}  ${g.listed ? '已在商店显示' : '未在商店显示'}${g.cloudSave ? '  云存档' : ''}`);
   }
 }
 

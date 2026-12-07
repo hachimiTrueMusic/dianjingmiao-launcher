@@ -35,6 +35,8 @@ const state = {
   modal: null, // { type, ...options }
   lobby: { filter: 'all', status: new Map(), rooms: new Map(), loaded: false, error: false },
   info: {},
+  // 云存档设置页的数据：{ loading, games: [{ gameId, local, cloud, error }], online }
+  saves: { loading: false, games: [], online: true, busy: null, confirmDelete: null },
   // 启动器自更新：phase = idle | available | downloading | installing
   update: { info: null, phase: 'idle', open: false, downloaded: 0, total: null, error: '' },
 };
@@ -64,6 +66,10 @@ function bytes(value) {
   if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
   return `${(value / 1024 ** 3).toFixed(2)} GB`;
 }
+
+// 云存档的时间都是北京时间（2026-12-07T20:31:05+08:00），直接显示为 2026-12-07 20:31:05。
+const saveBytes = (value) => (value < 1024 ? `${value} B` : bytes(value));
+const beijing = (iso) => (iso ? esc(`${iso.slice(0, 10)} ${iso.slice(11, 19)}`) : '');
 
 function duration(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return '--:--';
@@ -320,6 +326,7 @@ function openMenu(anchor) {
     ['check-updates', I.refresh, '检查更新', !released],
     ['lobby', I.users, '组队大厅', false],
     null,
+    ['settings-saves', I.cloud, '云存档', false],
     ['settings-download', I.download, '下载设置', false],
     ['uninstall', I.trash, '卸载游戏', !installed || busy || state.running.has(g.id), 'danger'],
   ];
@@ -350,7 +357,9 @@ function openModal(modal) {
 }
 
 function closeModal() {
+  const pending = state.modal?.resolve;
   state.modal = null;
+  pending?.(null);
   el.modalLayer.hidden = true;
   el.modal.innerHTML = '';
   renderUpdate();
@@ -360,9 +369,9 @@ function renderModal() {
   const m = state.modal;
   if (!m) return;
   const scroll = $('.modal-body', el.modal)?.scrollTop ?? 0;
-  const renderers = { settings: settingsModal, lobby: lobbyModal, account: accountModal, room: roomModal, highlights: highlightsModal, confirm: confirmModal };
-  const { compact, html } = renderers[m.type](m);
-  el.modal.className = `modal${compact ? ' compact' : ''}`;
+  const renderers = { settings: settingsModal, lobby: lobbyModal, account: accountModal, room: roomModal, highlights: highlightsModal, confirm: confirmModal, saves: savesModal };
+  const { compact, wide, html } = renderers[m.type](m);
+  el.modal.className = `modal${compact ? ' compact' : ''}${wide ? ' wide' : ''}`;
   el.modal.setAttribute('aria-labelledby', 'modal-title');
   el.modal.innerHTML = `<button type="button" class="modal-close" data-action="close-modal" aria-label="关闭">${I.close}</button>${html}`;
   const body = $('.modal-body', el.modal);
@@ -376,7 +385,7 @@ const toggle = (key, label, badge = '', hint = '') => `
     <label class="switch"><input type="checkbox" data-setting="${key}" ${state.settings[key] ? 'checked' : ''} aria-label="${label}"><span></span></label></div>`;
 
 function settingsModal(m) {
-  const tabs = ['通用', '下载', '通知', '工具', '关于'];
+  const tabs = ['通用', '下载', '云存档', '通知', '工具', '关于'];
   const tab = tabs.includes(m.tab) ? m.tab : '通用';
   let body = '';
   if (tab === '通用') {
@@ -407,6 +416,8 @@ function settingsModal(m) {
           return `<button type="button" class="chip ${state.settings.speedLimit === value ? 'active' : ''}" data-speed="${value}">${mb ? `${mb} MB/s` : '不限速'}</button>`;
         }).join('')}</div>
       </div></div>`;
+  } else if (tab === '云存档') {
+    body = cloudSaveSettings();
   } else if (tab === '通知') {
     body = `
       <p class="group-label">系统通知</p>
@@ -450,6 +461,127 @@ function settingsModal(m) {
         ${tabs.map((name) => `<button type="button" class="nav-item ${name === tab ? 'active' : ''}" data-settings-tab="${name}">${name}</button>`).join('')}</nav>
       <div class="modal-body"><h3 class="modal-title">${tab}</h3>${body}</div>`,
   };
+}
+
+// ---------- 云存档（进阶功能） ----------
+function saveSummary(item) {
+  const { local, cloud } = item;
+  if (item.error) return `<small class="error-text">${esc(item.error)}</small>`;
+  if (local && cloud && local.fingerprint === cloud.fingerprint) {
+    return `<small><span class="online-dot"></span>已同步 · ${beijing(cloud.modifiedAt)}</small>`;
+  }
+  const cloudText = !state.saves.online ? '暂时无法读取'
+    : cloud ? `${beijing(cloud.modifiedAt)}${cloud.device ? ` · ${esc(cloud.device)}` : ''}` : '无备份';
+  return `<small>本地　${local ? beijing(local.modifiedAt) : '无存档'}</small><small>云端　${cloudText}</small>`;
+}
+
+function saveRow(item) {
+  const g = game(item.gameId);
+  if (!g) return '';
+  const busy = state.saves.busy === item.gameId;
+  const running = state.running.has(item.gameId);
+  const actions = state.saves.confirmDelete === item.gameId
+    ? `<span class="save-confirm">删除云端的所有备份？</span>
+       <button type="button" class="btn ghost" data-save-cancel>取消</button>
+       <button type="button" class="btn primary" data-save-delete="${g.id}" ${busy ? 'disabled' : ''}>删除</button>`
+    : `<button type="button" class="btn ghost" data-save-folder="${g.id}" title="打开存档目录">${I.folder}</button>
+       ${item.cloud ? `<button type="button" class="btn ghost danger" data-save-ask-delete="${g.id}" title="删除云端的所有备份">删除云端</button>` : ''}
+       <button type="button" class="btn" data-save-upload="${g.id}" ${busy || running || !item.local || !state.me ? 'disabled' : ''}>${I.cloudUp}${busy ? '正在备份' : '立即备份'}</button>`;
+  return `<div class="row save-row">
+    <img src="${thumb(g)}" alt="">
+    <div class="save-info"><strong>${esc(g.name)}</strong>${saveSummary(item)}</div>
+    <div class="save-actions">${actions}</div></div>`;
+}
+
+function cloudSaveSettings() {
+  const s = state.saves;
+  const list = s.loading && !s.games.length ? '<div class="row"><span class="muted">正在读取…</span></div>'
+    : s.games.map(saveRow).join('') || '<div class="row"><span class="muted">已安装的游戏还没有接入云存档。</span></div>';
+  return `
+    <p class="group-label">云端备份<span class="badge label-badge">进阶</span></p>
+    <div class="group">
+      ${toggle('cloudSave', '启用云存档', '', '开始游戏前比对云端备份，不一致时按时间选择；退出游戏后自动上传')}
+    </div>
+    ${state.me ? '' : '<p class="group-hint warn">登录电警喵账号后才能使用云存档。</p>'}
+    <p class="group-label">游戏存档</p>
+    <div class="group">${list}</div>
+    <p class="group-hint">时间均为北京时间。云端为每个游戏保留最近 3 份备份；用云端存档替换本地前，原本地存档会备份到启动器数据目录（每个游戏保留最近 5 份）。</p>
+    <div class="group" style="margin-top:12px">
+      <div class="row"><span>被替换前的本地存档备份</span><button type="button" class="btn" data-action="save-backups">打开</button></div>
+    </div>`;
+}
+
+async function loadSaves() {
+  state.saves.loading = true;
+  try {
+    const overview = await api.cloudSave.overview();
+    state.saves.games = overview.games;
+    state.saves.online = overview.online;
+  } catch (error) {
+    toast(error.message);
+  }
+  state.saves.loading = false;
+  if (state.modal?.type === 'settings' && state.modal.tab === '云存档') { state.modal.keepScroll = true; renderModal(); }
+}
+
+// 选择窗口：本地与云端各一张卡片，默认选中修改时间较新的一份。
+function savesModal(m) {
+  const g = game(m.gameId);
+  const { local, cloud } = m.result;
+  const newer = local && Date.parse(local.modifiedAt) >= Date.parse(cloud.modifiedAt) ? 'local' : 'cloud';
+  const choice = m.choice ?? newer;
+  const card = (key, icon, title, info, lines) => `
+    <button type="button" class="save-option ${choice === key ? 'selected' : ''}" data-save-choice="${key}" aria-pressed="${choice === key}">
+      <span class="save-option-head">${icon}<strong>${title}</strong>${newer === key ? '<span class="badge accent">较新</span>' : ''}</span>
+      ${info ? `<span class="save-time"><small>最后修改（北京时间）</small>${beijing(info.modifiedAt)}</span>` : '<span class="save-time empty-time"><small>最后修改</small>没有存档</span>'}
+      <span class="save-meta">${lines.filter(Boolean).join('<br>')}</span>
+    </button>`;
+  const note = choice === 'cloud'
+    ? '将下载云端存档替换本地存档。替换前，当前的本地存档会备份到启动器数据目录，可在「设置 → 云存档」中打开。'
+    : '保留这台电脑上的存档。退出游戏后，本地存档会上传并成为新的云端备份（云端仍保留之前的备份）。';
+  return {
+    compact: true,
+    wide: true,
+    html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">选择存档</h3>
+      <p class="modal-sub">「${esc(g.name)}」的本地存档与云端备份不一致，请选择这次使用哪一份。</p>
+      <div class="save-options">
+        ${card('local', I.folder, '本地存档', local, local ? [`${local.files} 个文件 · ${saveBytes(local.size)}`, '这台电脑'] : ['这台电脑上还没有存档'])}
+        ${card('cloud', I.cloud, '云端备份', cloud, [`${cloud.files} 个文件 · ${saveBytes(cloud.size)}`, `上传于 ${beijing(cloud.uploadedAt)}${cloud.device ? ` · 来自 ${esc(cloud.device)}` : ''}`])}
+      </div>
+      <p class="save-note">${note}</p>
+      <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">取消</button>
+        <button type="button" class="btn primary" data-action="save-confirm" autofocus>${choice === 'cloud' ? '使用云端存档并开始' : '使用本地存档并开始'}</button></div>
+    </div>`,
+  };
+}
+
+function chooseSave(gameId, result) {
+  return new Promise((resolve) => openModal({ type: 'saves', gameId, result, resolve }));
+}
+
+// 启动前同步存档：返回 false 表示不启动（玩家取消或替换失败）。离线、未接入、关闭时直接启动。
+async function syncSavesBeforeLaunch(gameId) {
+  if (!state.settings.cloudSave) return true;
+  let result;
+  try {
+    result = await api.cloudSave.check(gameId);
+  } catch {
+    return true;
+  }
+  if (result.status === 'offline') toast('暂时无法连接云存档，将使用本地存档');
+  if (result.status === 'error') toast(`云存档：${result.message}`);
+  if (result.status !== 'conflict') return true;
+  const choice = await chooseSave(gameId, result);
+  if (!choice) return false;
+  try {
+    const resolved = await api.cloudSave.resolve(gameId, choice, result.cloud.fingerprint);
+    if (choice === 'cloud') toast(resolved.backup ? '已换成云端存档，原本地存档已备份' : '已换成云端存档');
+    return true;
+  } catch (error) {
+    toast(error.message || '无法使用云端存档，请重试。');
+    return false;
+  }
 }
 
 function roomsFor(filter) {
@@ -651,6 +783,7 @@ async function launchGame(gameId, join = null) {
       return false;
     }
   }
+  if (!(await syncSavesBeforeLaunch(gameId))) return false;
   const ok = await attempt(() => api.game.launch(gameId, join));
   if (ok) state.running.add(gameId);
   return ok;
@@ -778,6 +911,16 @@ const actions = {
   picker: () => setView(state.view === 'picker' ? 'home' : 'picker'),
   settings: () => openModal({ type: 'settings', tab: '通用' }),
   'settings-download': () => openModal({ type: 'settings', tab: '下载' }),
+  'settings-saves': () => { openModal({ type: 'settings', tab: '云存档' }); loadSaves(); },
+  'save-backups': () => attempt(() => api.cloudSave.openBackups()),
+  'save-confirm': () => {
+    const m = state.modal;
+    const choice = m.choice ?? (m.result.local && Date.parse(m.result.local.modifiedAt) >= Date.parse(m.result.cloud.modifiedAt) ? 'local' : 'cloud');
+    const resolve = m.resolve;
+    m.resolve = null;
+    closeModal();
+    resolve(choice);
+  },
   minimize: () => api.window.minimize(),
   'close-window': () => api.window.close(),
   'close-modal': closeModal,
@@ -894,7 +1037,37 @@ document.addEventListener('click', async (event) => {
     renderHome();
     return;
   }
-  if (d.settingsTab) { state.modal.tab = d.settingsTab; renderModal(); $(`[data-settings-tab="${d.settingsTab}"]`)?.focus(); return; }
+  if (d.settingsTab) {
+    state.modal.tab = d.settingsTab;
+    renderModal();
+    $(`[data-settings-tab="${d.settingsTab}"]`)?.focus();
+    if (d.settingsTab === '云存档') loadSaves();
+    return;
+  }
+  if (d.saveChoice) { state.modal.choice = d.saveChoice; renderModal(); $(`[data-save-choice="${d.saveChoice}"]`)?.focus(); return; }
+  if (d.saveFolder) { attempt(() => api.cloudSave.openFolder(d.saveFolder)); return; }
+  if (d.saveAskDelete || d.saveCancel !== undefined) {
+    state.saves.confirmDelete = d.saveAskDelete ?? null;
+    state.modal.keepScroll = true;
+    renderModal();
+    return;
+  }
+  if (d.saveDelete || d.saveUpload) {
+    const gameId = d.saveDelete ?? d.saveUpload;
+    state.saves.busy = gameId;
+    state.modal.keepScroll = true;
+    renderModal();
+    if (d.saveDelete) {
+      if (await attempt(() => api.cloudSave.remove(gameId))) toast('云端备份已删除');
+      state.saves.confirmDelete = null;
+    } else {
+      const result = await attempt(() => api.cloudSave.upload(gameId));
+      if (result) toast(saveResultText(gameId, result, true));
+    }
+    state.saves.busy = null;
+    await loadSaves();
+    return;
+  }
   if (d.speed) {
     const settings = await attempt(() => api.updateSettings({ speedLimit: Number(d.speed) }));
     if (settings) { state.settings = settings; state.modal.keepScroll = true; renderModal(); }
@@ -1010,6 +1183,21 @@ api.onGameStatus(({ games }) => {
   renderQuickLinks();
   renderAction();
   if (state.modal?.type === 'lobby') { state.modal.keepScroll = true; renderModal(); }
+});
+function saveResultText(gameId, result, manual = false) {
+  const name = game(gameId)?.name ?? gameId;
+  switch (result.status) {
+    case 'uploaded': return `「${name}」存档已备份到云端`;
+    case 'unchanged': return manual ? `「${name}」存档没有变化，云端已是最新` : '';
+    case 'conflict': return `「${name}」的云端存档已被其他电脑更新，本次没有上传；下次开始游戏时可以选择`;
+    case 'unsupported': return `「${name}」没有接入云存档`;
+    default: return `「${name}」存档未能备份：${result.message ?? '请稍后重试'}`;
+  }
+}
+api.onCloudSave((gameId, result) => {
+  const text = saveResultText(gameId, result);
+  if (text) toast(text);
+  if (state.modal?.type === 'settings' && state.modal.tab === '云存档') loadSaves();
 });
 api.onLauncherUpdateProgress((downloaded, total) => {
   const u = state.update;

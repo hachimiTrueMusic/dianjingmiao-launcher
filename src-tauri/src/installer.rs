@@ -52,6 +52,9 @@ pub struct Manifest {
     #[serde(default)]
     pub args: Vec<String>,
     pub files: Vec<ManifestFile>,
+    /// 云存档位置（可选），安装时原样写入 .launcher/saves.json（读取时再校验），见 cloud_save.rs。
+    #[serde(default)]
+    pub saves: Option<serde_json::Value>,
 }
 
 pub struct Installed {
@@ -505,6 +508,11 @@ impl GameManager {
             }
         }
         tokio::fs::write(dir.join(META_DIR).join("files.json"), serde_json::to_string(&manifest.files)?).await?;
+        let saves_file = dir.join(META_DIR).join(crate::cloud_save::SPEC_FILE);
+        match &manifest.saves {
+            Some(saves) => tokio::fs::write(&saves_file, serde_json::to_string(saves)?).await?,
+            None => remove_if_exists(&saves_file).await?,
+        }
         let args = serde_json::to_string(&manifest.args)?;
         let ini = format!("[general]\ngame_id={}\ngame_version={}\ngame_exe_name={}\ngame_args={}\n", game_id, manifest.version, manifest.exe, args);
         tokio::fs::write(dir.join("config.ini"), ini).await?;
@@ -660,6 +668,14 @@ impl GameManager {
         }
         let web = exe.extension().is_some_and(|ext| ext == "html");
         Ok(LaunchTarget { dir, exe, args: installed.args, web })
+    }
+
+    /// 已安装游戏的云存档范围：(存档声明, 安装目录, 发布文件)。没有声明时为 None。
+    pub fn save_target(&self, game_id: &str) -> Option<(crate::cloud_save::SaveSpec, PathBuf, Vec<String>)> {
+        let installed = self.read_installed(game_id)?;
+        let dir = self.registry.lock().unwrap().get(game_id).cloned()?;
+        let spec = crate::cloud_save::read_spec(&dir.join(META_DIR))?;
+        Some((spec, dir, installed.files.into_iter().map(|f| f.path).collect()))
     }
 
     /// 已安装游戏的目录（供游戏窗口的自定义协议读取文件）。

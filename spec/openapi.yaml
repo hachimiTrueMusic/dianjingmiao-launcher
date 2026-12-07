@@ -1,12 +1,13 @@
 openapi: 3.1.1
 info:
   title: 电警喵启动器 API
-  version: 0.7.0
+  version: 0.8.0
   description: >-
     Launcher service: game catalog, install manifests and downloads, developer
     publishing, launcher self-update, unified player accounts (player ID +
-    nickname, login tickets for games), and the team lobby (live rooms reported
-    by game servers, joinable from the launcher, plus recruitment posts).
+    nickname, login tickets for games), the team lobby (live rooms reported
+    by game servers, joinable from the launcher, plus recruitment posts), and
+    cloud saves (per player and game; all times are Beijing time, +08:00).
 paths:
   /v1/accounts:
     post:
@@ -166,6 +167,104 @@ paths:
       responses:
         '204': {description: Recorded}
         '401': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/me/saves:
+    get:
+      operationId: listCloudSaves
+      summary: The player's current cloud save for every game
+      security: [{loginSecret: []}]
+      responses:
+        '200':
+          description: Current saves
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [saves]
+                properties:
+                  saves: {type: array, items: {$ref: '#/components/schemas/CloudSave'}}
+        '401': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/me/saves/{gameId}:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    get:
+      operationId: getCloudSave
+      summary: Current cloud save and earlier backups (newest first, at most 3 in total)
+      security: [{loginSecret: []}]
+      responses:
+        '200':
+          description: Cloud save state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [current, history]
+                properties:
+                  current:
+                    oneOf: [{$ref: '#/components/schemas/CloudSave'}, {type: 'null'}]
+                  history: {type: array, items: {$ref: '#/components/schemas/CloudSave'}}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: uploadCloudSave
+      summary: Upload a DJMSAVE1 archive. Rejected with 409 when base does not match the current cloud save (another device uploaded first).
+      security: [{loginSecret: []}]
+      parameters:
+        - {name: base, in: query, required: true, schema: {type: string, pattern: '^(none|[0-9a-f]{64})$'}, description: Fingerprint of the cloud save the uploader last synced with; none when there was none}
+        - {name: device, in: query, schema: {type: string, maxLength: 40}, description: Computer name shown to the player}
+      requestBody:
+        required: true
+        description: '"DJMSAVE1\n" + one-line JSON header {v: 1, modifiedAt, files: [{path, size, sha256, modifiedAt}]} + "\n" + file contents in header order. At most 32 MB and 2000 files.'
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '201':
+          description: Stored as the new current save
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CloudSave'}
+        '200':
+          description: Same content as the current save; nothing changed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CloudSave'}
+        '403': {description: The game's current version does not declare saves}
+        '409':
+          description: The cloud save changed since base
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: {type: string}
+                  current: {$ref: '#/components/schemas/CloudSave'}
+        '413': {description: Archive larger than 32 MB}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteCloudSave
+      summary: Delete all cloud backups of this game
+      security: [{loginSecret: []}]
+      responses:
+        '204': {description: Deleted}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/me/saves/{gameId}/data:
+    parameters: [{$ref: '#/components/parameters/GameId'}]
+    get:
+      operationId: downloadCloudSave
+      summary: Download the current archive, or one from history by sha256
+      security: [{loginSecret: []}]
+      parameters:
+        - {name: sha256, in: query, schema: {type: string, pattern: '^[0-9a-f]{64}$'}}
+      responses:
+        '200':
+          description: DJMSAVE1 archive
+          headers:
+            X-DJM-Save-Fingerprint: {schema: {type: string}}
+            X-DJM-Save-Modified: {schema: {type: string}}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '404': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /v1/games/{gameId}/rooms:
     parameters:
@@ -465,6 +564,7 @@ components:
           type: array
           items: {type: string}
           description: Release notes of this version, when the release source provides them.
+        saves: {$ref: '#/components/schemas/SaveSpec'}
         files:
           type: array
           items:
@@ -475,6 +575,30 @@ components:
               size: {type: integer, minimum: 0}
               sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
               url: {type: string, description: Download URL, absolute or relative to the server.}
+    SaveSpec:
+      type: object
+      description: Where the game keeps its saves (declared with the release, enables cloud saves).
+      required: [root]
+      properties:
+        root: {type: string, pattern: '^\{(appdata|localappdata|userprofile|documents|savedgames|install)\}(/[^/]+)*$', example: '{appdata}/MyGame'}
+        include: {type: array, maxItems: 32, items: {type: string}, description: Files or folders to back up (* is a wildcard); all files when empty}
+        exclude: {type: array, maxItems: 32, items: {type: string}}
+    BeijingTime:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$'
+      example: '2026-12-07T20:31:05+08:00'
+    CloudSave:
+      type: object
+      required: [gameId, sha256, fingerprint, size, files, modifiedAt, uploadedAt, device]
+      properties:
+        gameId: {type: string}
+        sha256: {type: string, description: SHA-256 of the archive}
+        fingerprint: {type: string, description: 'SHA-256 of "<path>\t<sha256>\n" for every file, sorted by path bytes; depends only on paths and contents'}
+        size: {type: integer}
+        files: {type: integer}
+        modifiedAt: {$ref: '#/components/schemas/BeijingTime'}
+        uploadedAt: {$ref: '#/components/schemas/BeijingTime'}
+        device: {type: string}
     LiveRoom:
       type: object
       required: [kind, roomId, gameId, title, note, createdAt, players, maxPlayers, status, joinable]

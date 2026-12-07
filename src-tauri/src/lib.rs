@@ -1,6 +1,7 @@
-//! 电警喵启动器客户端：单实例、窗口与托盘、游戏安装与启动、组队大厅代理。
+//! 电警喵启动器客户端：单实例、窗口与托盘、游戏安装与启动、组队大厅代理、云存档。
 
 mod catalog;
+mod cloud_save;
 mod installer;
 mod launcher_update;
 mod settings;
@@ -48,6 +49,10 @@ struct AppState {
     http: reqwest::Client,
     launcher_update: LauncherUpdate,
     last_refresh: Mutex<Option<std::time::Instant>>,
+    /// 云存档：每个游戏上次与云端一致时的云端指纹。
+    save_records: cloud_save::SyncRecords,
+    /// 正在同步存档的游戏（上传未完成时不比对、不启动）。
+    syncing: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -242,6 +247,232 @@ fn game_ended(app: &AppHandle, game_id: &str) {
     if state.settings().restore_after_game {
         show_main(app);
     }
+    if state.settings().cloud_save {
+        let handle = app.clone();
+        let id = game_id.to_string();
+        tauri::async_runtime::spawn(async move { upload_after_game(&handle, &id).await });
+    }
+}
+
+// ---------- 云存档 ----------
+
+/// 游戏的存档范围；游戏没有声明存档位置时为 None。
+fn save_scope(state: &AppState, game_id: &str) -> Result<Option<cloud_save::Scope>, String> {
+    let Some((spec, dir, files)) = state.games.save_target(game_id) else { return Ok(None) };
+    cloud_save::Scope::new(spec, &dir, &files).map(Some)
+}
+
+fn save_secret(state: &AppState) -> Option<String> {
+    Some(state.secret.lock().unwrap().clone()).filter(|s| !s.is_empty())
+}
+
+/// 标记游戏正在同步存档，离开作用域时取消。
+struct Syncing<'a>(&'a AppState, String);
+
+impl<'a> Syncing<'a> {
+    /// 等待同一个游戏之前的同步结束（最多 60 秒）再开始。
+    async fn begin(state: &'a AppState, game_id: &str) -> Syncing<'a> {
+        for _ in 0..300 {
+            if state.syncing.lock().unwrap().insert(game_id.to_string()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Syncing(state, game_id.to_string())
+    }
+}
+
+impl Drop for Syncing<'_> {
+    fn drop(&mut self) {
+        self.0.syncing.lock().unwrap().remove(&self.1);
+    }
+}
+
+async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task).await.map_err(|e| e.to_string())?
+}
+
+/// 上传本地存档（与上次同步时没有变化、或本地没有存档时不上传）。
+/// 返回 { status: uploaded | unchanged | conflict | unsupported, local, cloud }；云端已被其他设备更新时为 conflict。
+async fn upload_saves(state: &AppState, game_id: &str) -> Result<Value, String> {
+    let Some(scope) = save_scope(state, game_id)? else { return Ok(json!({ "status": "unsupported" })) };
+    let secret = save_secret(state).ok_or("登录后才能使用云存档。")?;
+    let _guard = Syncing::begin(state, game_id).await;
+    let base = state.save_records.base(game_id);
+    let (archive, snapshot) = blocking(move || cloud_save::pack(&scope)).await?;
+    if snapshot.is_empty() || snapshot.fingerprint == base {
+        return Ok(json!({ "status": "unchanged", "local": snapshot.summary() }));
+    }
+    let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
+    match api.upload(game_id, &base, &cloud_save::device_name(), archive).await {
+        Ok(meta) => {
+            state.save_records.set(game_id, meta.get("fingerprint").and_then(Value::as_str).unwrap_or(&snapshot.fingerprint));
+            Ok(json!({ "status": "uploaded", "local": snapshot.summary(), "cloud": meta }))
+        }
+        Err(cloud_save::UploadError::Conflict(current)) => Ok(json!({ "status": "conflict", "local": snapshot.summary(), "cloud": current })),
+        Err(cloud_save::UploadError::Failed(message)) => Err(message),
+    }
+}
+
+/// 游戏退出后自动上传，结果交给界面提示；启动器在后台时，失败和冲突以系统通知提醒。
+async fn upload_after_game(app: &AppHandle, game_id: &str) {
+    let state = app.state::<AppState>();
+    if save_secret(&state).is_none() {
+        return;
+    }
+    let result = upload_saves(&state, game_id).await;
+    let name = state.game_name(game_id);
+    let alert = match &result {
+        Ok(value) if value["status"] == "conflict" => Some(format!("「{name}」的云端存档已被其他电脑更新，本次存档没有上传。下次开始游戏时可以选择使用哪一份。")),
+        Err(message) => Some(format!("「{name}」的存档没有备份到云端：{message}")),
+        _ => None,
+    };
+    let payload = match result {
+        Ok(value) => value,
+        Err(message) => json!({ "status": "error", "message": message }),
+    };
+    if payload["status"] == "unsupported" {
+        return;
+    }
+    let _ = app.emit("cloud-save", (game_id, &payload));
+    if let Some(alert) = alert {
+        if !main_focused(app) {
+            notify(app, alert);
+        }
+    }
+}
+
+/// 启动前比对本地存档与云端备份。返回 { status, local, cloud }：
+/// status = disabled | unsupported | signed-out | offline | error | synced | local-only | conflict。
+/// conflict（包括本地没有存档而云端有）时由玩家在界面上按时间选择，然后调用 cloud_save_resolve。
+#[tauri::command]
+async fn cloud_save_check(state: State<'_, AppState>, game_id: String) -> CmdResult<Value> {
+    if !state.settings().cloud_save {
+        return Ok(json!({ "status": "disabled" }));
+    }
+    let scope = match save_scope(&state, &game_id) {
+        Ok(Some(scope)) => scope,
+        Ok(None) => return Ok(json!({ "status": "unsupported" })),
+        Err(message) => return Ok(json!({ "status": "error", "message": message })),
+    };
+    let Some(secret) = save_secret(&state) else { return Ok(json!({ "status": "signed-out" })) };
+    let _guard = Syncing::begin(&state, &game_id).await;
+    let local = match blocking(move || cloud_save::scan(&scope)).await {
+        Ok(local) => local,
+        Err(message) => return Ok(json!({ "status": "error", "message": message })),
+    };
+    let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
+    let cloud = match api.current(&game_id).await {
+        Ok(cloud) => cloud,
+        Err(message) => return Ok(json!({ "status": "offline", "message": message, "local": local.summary() })),
+    };
+    let cloud_base = cloud.get("fingerprint").and_then(Value::as_str).unwrap_or(cloud_save::NONE).to_string();
+    let status = if local.base() == cloud_base {
+        state.save_records.set(&game_id, &cloud_base);
+        "synced"
+    } else if cloud.is_null() {
+        state.save_records.set(&game_id, cloud_save::NONE);
+        "local-only"
+    } else {
+        "conflict"
+    };
+    Ok(json!({ "status": status, "local": local.summary(), "cloud": cloud }))
+}
+
+/// 玩家的选择：choice = local（保留本地，退出游戏后覆盖云端）或 cloud（下载云端存档替换本地，本地先备份）。
+/// cloud_fingerprint 为选择窗口里显示的云端存档，云端在此期间又变了时拒绝，让玩家重新选择。
+#[tauri::command]
+async fn cloud_save_resolve(state: State<'_, AppState>, game_id: String, choice: String, cloud_fingerprint: String) -> CmdResult<Value> {
+    if choice == "local" {
+        state.save_records.set(&game_id, &cloud_fingerprint);
+        return Ok(json!({ "backup": null }));
+    }
+    if choice != "cloud" {
+        return Err("无效的选择。".into());
+    }
+    let scope = save_scope(&state, &game_id)?.ok_or("这个游戏没有开启云存档。")?;
+    let secret = save_secret(&state).ok_or("登录后才能使用云存档。")?;
+    let _guard = Syncing::begin(&state, &game_id).await;
+    let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
+    let archive = api.download(&game_id).await?;
+    let files = cloud_save::unpack(&archive)?;
+    let downloaded = cloud_save::fingerprint(files.iter().map(|(f, _)| (f.path.as_str(), f.sha256.as_str())));
+    if downloaded != cloud_fingerprint {
+        return Err("云端存档刚刚又被更新了，请重新开始游戏再选择。".into());
+    }
+    let backups = state.data_dir.join("save-backups").join(&game_id);
+    let backup = blocking(move || cloud_save::apply(&scope, &archive, &backups)).await?;
+    state.save_records.set(&game_id, &downloaded);
+    Ok(json!({ "backup": backup.map(|p| p.to_string_lossy().into_owned()) }))
+}
+
+/// 手动上传（设置 → 云存档 → 立即备份）。
+#[tauri::command]
+async fn cloud_save_upload(state: State<'_, AppState>, game_id: String) -> CmdResult<Value> {
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("请先退出游戏再备份。".into());
+    }
+    Ok(upload_saves(&state, &game_id).await?)
+}
+
+/// 设置页：已安装且接入了云存档的游戏，各自的本地存档与云端备份。
+#[tauri::command]
+async fn cloud_save_overview(state: State<'_, AppState>) -> CmdResult<Value> {
+    let ids: Vec<String> = state.games_info.lock().unwrap().iter().map(|g| g.id.clone()).collect();
+    let mut games = Vec::new();
+    for id in ids {
+        let scope = match save_scope(&state, &id) {
+            Ok(Some(scope)) => scope,
+            Ok(None) => continue,
+            Err(message) => {
+                games.push(json!({ "gameId": id, "error": message }));
+                continue;
+            }
+        };
+        let local = blocking(move || cloud_save::scan(&scope)).await;
+        games.push(match local {
+            Ok(local) => json!({ "gameId": id, "local": local.summary() }),
+            Err(message) => json!({ "gameId": id, "error": message }),
+        });
+    }
+    let mut cloud = None;
+    if let (Some(secret), false) = (save_secret(&state), games.is_empty()) {
+        let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
+        cloud = api.list().await.ok();
+    }
+    if let Some(list) = &cloud {
+        for game in &mut games {
+            game["cloud"] = list.get(game["gameId"].as_str().unwrap_or_default()).cloned().unwrap_or(Value::Null);
+        }
+    }
+    Ok(json!({ "games": games, "online": cloud.is_some() }))
+}
+
+#[tauri::command]
+async fn cloud_save_delete(state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
+    let secret = save_secret(&state).ok_or("登录后才能使用云存档。")?;
+    let _guard = Syncing::begin(&state, &game_id).await;
+    let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
+    api.delete(&game_id).await?;
+    state.save_records.set(&game_id, cloud_save::NONE);
+    Ok(())
+}
+
+#[tauri::command]
+fn cloud_save_open_folder(app: AppHandle, state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
+    let scope = save_scope(&state, &game_id)?.ok_or("这个游戏没有开启云存档。")?;
+    if !scope.root.is_dir() {
+        return Err("还没有存档。".into());
+    }
+    app.opener().open_path(scope.root.to_string_lossy(), None::<&str>).map_err(|e| CmdError::from(e.to_string()))
+}
+
+/// 打开覆盖本地存档前的备份目录。
+#[tauri::command]
+fn cloud_save_open_backups(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let dir = state.data_dir.join("save-backups");
+    std::fs::create_dir_all(&dir).map_err(|e| CmdError::from(e.to_string()))?;
+    app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(|e| CmdError::from(e.to_string()))
 }
 
 // ---------- 在线状态与玩家上线提醒 ----------
@@ -454,10 +685,17 @@ fn game_open_folder(app: AppHandle, state: State<'_, AppState>, game_id: String)
 /// 交给游戏的账号与房间信息（见 docs/开发者接入文档.md「四、五」）：
 /// DJM_TICKET 登录票据、DJM_PLAYER_ID 玩家 ID、DJM_NICKNAME 昵称、DJM_JOIN 要加入的房间、DJM_SERVER 启动器服务地址。
 /// 未登录或服务不可用时只给 DJM_SERVER（和 DJM_JOIN），游戏应能以游客身份继续。
+/// 云存档开启且游戏声明了存档位置时：DJM_CLOUD_SAVE=1、DJM_SAVE_DIR 为存档目录。
 async fn launch_env(state: &AppState, game_id: &str, join: Option<&str>) -> Vec<(&'static str, String)> {
     let mut env = vec![("DJM_SERVER", state.config.server.url.clone()), ("DJM_LAUNCHER", "1".to_string())];
     if let Some(room) = join {
         env.push(("DJM_JOIN", room.to_string()));
+    }
+    if state.settings().cloud_save {
+        if let Ok(Some(scope)) = save_scope(state, game_id) {
+            env.push(("DJM_CLOUD_SAVE", "1".to_string()));
+            env.push(("DJM_SAVE_DIR", scope.root.to_string_lossy().into_owned()));
+        }
     }
     if state.secret.lock().unwrap().is_empty() {
         return env;
@@ -484,6 +722,9 @@ async fn game_launch(app: AppHandle, state: State<'_, AppState>, game_id: String
         return Err("游戏正在运行。".into());
     }
     let target = state.games.launch_target(&game_id)?;
+    if state.syncing.lock().unwrap().contains(&game_id) {
+        return Err("正在同步存档，请稍候。".into());
+    }
     let env = launch_env(&state, &game_id, join.as_deref()).await;
     if state.running.lock().unwrap().contains(&game_id) {
         return Err("游戏正在运行。".into());
@@ -692,6 +933,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let args: Vec<String> = std::env::args().collect();
+    let save_records = cloud_save::SyncRecords::load(&data_dir);
     app.manage(AppState {
         config,
         catalog: Mutex::new(catalog),
@@ -709,6 +951,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         http: reqwest::Client::new(),
         launcher_update: LauncherUpdate::default(),
         last_refresh: Mutex::new(None),
+        save_records,
+        syncing: Mutex::new(HashSet::new()),
     });
 
     let main = app.get_webview_window("main").ok_or("main window")?;
@@ -841,6 +1085,13 @@ pub fn run() {
             window_close,
             launcher_check_update,
             launcher_install_update,
+            cloud_save_check,
+            cloud_save_resolve,
+            cloud_save_upload,
+            cloud_save_overview,
+            cloud_save_delete,
+            cloud_save_open_folder,
+            cloud_save_open_backups,
             debug_log,
         ])
         .build(tauri::generate_context!())

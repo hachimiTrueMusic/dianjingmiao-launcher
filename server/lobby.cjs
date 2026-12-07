@@ -218,7 +218,18 @@ function createLobby({ catalog, store, id, secret, digest, playerId: newPlayerId
     }
   }
 
-  return { call };
+  // 由登录口令得到玩家 ID（云存档等不经 call 的接口使用），无效时抛出 401。
+  async function playerFor(authorization) {
+    const token = authorization?.match(/^Bearer ([A-Za-z0-9_-]{40,100})$/i)?.[1];
+    const verifier = token ? await digest(token) : null;
+    try {
+      return accountFor(store.read(), verifier).playerId;
+    } catch (error) {
+      throw Object.assign(new Error(error.message), { status: 401 });
+    }
+  }
+
+  return { call, playerFor };
 }
 
 module.exports = { createLobby, cleanNickname, NICKNAME_MAX };

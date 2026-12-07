@@ -66,6 +66,8 @@ pub struct Settings {
     pub notify_update: bool,
     /// 有玩家上线时提醒的游戏 ID。
     pub notify_online: Vec<String>,
+    /// 云存档（进阶功能）：启动游戏前比对云端备份，退出游戏后上传。默认开启。
+    pub cloud_save: bool,
     pub reserved: Vec<String>,
     pub selected_game: Option<String>,
 }
@@ -82,6 +84,7 @@ impl Settings {
             notify_download: true,
             notify_update: true,
             notify_online: vec![],
+            cloud_save: true,
             reserved: vec![],
             selected_game: None,
         }
@@ -118,6 +121,7 @@ impl Settings {
         flag("silentUpdate", &mut next.silent_update);
         flag("notifyDownload", &mut next.notify_download);
         flag("notifyUpdate", &mut next.notify_update);
+        flag("cloudSave", &mut next.cloud_save);
         if let Some(action) = patch.get("closeAction").and_then(Value::as_str) {
             if action == "tray" || action == "quit" {
                 next.close_action = action.into();
@@ -165,6 +169,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings::load(dir.path());
         assert_eq!(settings.close_action, "tray");
+        assert!(settings.cloud_save, "云存档默认开启");
+        assert!(!settings.patched(&json!({ "cloudSave": false })).cloud_save);
 
         let next = settings.patched(&json!({
             "closeAction": "explode", "speedLimit": 12345, "autoStart": "yes",

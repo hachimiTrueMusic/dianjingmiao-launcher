@@ -57,6 +57,16 @@
       check: () => call('launcher_check_update'),
       install: () => act('launcher_install_update'),
     },
+    // 云存档（进阶功能）：check 返回 { status, local, cloud }，见 src-tauri/src/lib.rs cloud_save_check。
+    cloudSave: {
+      check: (gameId) => call('cloud_save_check', { gameId }),
+      resolve: (gameId, choice, cloudFingerprint) => call('cloud_save_resolve', { gameId, choice, cloudFingerprint }),
+      upload: (gameId) => call('cloud_save_upload', { gameId }),
+      overview: () => call('cloud_save_overview'),
+      remove: (gameId) => act('cloud_save_delete', { gameId }),
+      openFolder: (gameId) => act('cloud_save_open_folder', { gameId }),
+      openBackups: () => act('cloud_save_open_backups'),
+    },
     onGameState: subscribe('game-state'),
     onGameRunning: subscribe('game-running'),
     onDeepLink: subscribe('deeplink'),
@@ -65,5 +75,7 @@
     onLauncherUpdateProgress: subscribe('launcher-update-progress'),
     // 每分钟一次的各游戏在线人数（GET /v1/game-status 的结果）。
     onGameStatus: subscribe('game-status'),
+    // 游戏退出后自动上传存档的结果：(gameId, { status: uploaded | unchanged | conflict | error, … })。
+    onCloudSave: subscribe('cloud-save'),
   };
 })();

@@ -1,6 +1,6 @@
 'use strict';
 
-// 启动器服务端：组队大厅 API（spec/openapi.yaml）+ 游戏目录 + 游戏安装包下载 + 开发者发布 + 启动器自更新。
+// 启动器服务端：组队大厅 API（spec/openapi.yaml）+ 游戏目录 + 游戏安装包下载 + 开发者发布 + 云存档 + 启动器自更新。
 // 独立部署，不随客户端分发：npm run server（本机）或 npm run server:lan（局域网）；正式部署见 deploy/。
 const { createServer } = require('node:http');
 const { createSecureServer } = require('node:http2');
@@ -18,6 +18,7 @@ const { createLauncherUpdates } = require('./launcher-update.cjs');
 const { createDevStore } = require('./dev-store.cjs');
 const { createTickets } = require('./tickets.cjs');
 const { createLiveRooms } = require('./live-rooms.cjs');
+const { createCloudSaves, LIMITS: SAVE_LIMITS } = require('./cloud-saves.cjs');
 
 const PUBLISH_TOOL = join(__dirname, '..', 'tools', 'djm-publish.cjs');
 const PUBLISH_GUIDE = join(__dirname, '..', 'docs', '开发者接入文档.md');
@@ -67,6 +68,55 @@ async function readBody(req, limit = 16_384) {
   } catch {
     throw Object.assign(new Error('请求需要有效的 JSON。'), { status: 400 });
   }
+}
+
+async function readRaw(req, limit) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > limit) throw Object.assign(new Error('请求体太大。'), { status: 413 });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Object.assign(new Error('请求体太大。'), { status: 413 });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+// 云存档：/v1/me/saves…，Authorization: Bearer <登录口令>。见 cloud-saves.cjs 与 docs/开发者接入文档.md「六」。
+async function handleSaves(req, res, url, lobby, saves) {
+  const path = url.pathname;
+  const match = /^\/v1\/me\/saves(?:\/([^/]+)(\/data)?)?$/.exec(path);
+  if (!match) { respond(res, 404, { message: '接口不存在。' }); return; }
+  const playerId = await lobby.playerFor(req.headers.authorization);
+  const gameId = match[1] && decodeURIComponent(match[1]);
+  if (!gameId) {
+    if (req.method !== 'GET') { respond(res, 405, { message: '不支持的请求方法。' }); return; }
+    respond(res, 200, { saves: saves.list(playerId) });
+    return;
+  }
+  if (match[2]) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { respond(res, 405, { message: '不支持的请求方法。' }); return; }
+    const file = saves.data(playerId, gameId, url.searchParams.get('sha256') || undefined);
+    await sendFile(req, res, file, 0, {
+      'Cache-Control': 'no-store',
+      'X-DJM-Save-Fingerprint': file.meta.fingerprint,
+      'X-DJM-Save-Modified': file.meta.modifiedAt,
+    });
+    return;
+  }
+  if (req.method === 'GET') { respond(res, 200, saves.get(playerId, gameId)); return; }
+  if (req.method === 'DELETE') { saves.remove(playerId, gameId); respond(res, 204, null); return; }
+  if (req.method === 'PUT') {
+    const body = await readRaw(req, SAVE_LIMITS.archiveBytes);
+    const { status, meta } = saves.put(playerId, gameId, body, {
+      base: url.searchParams.get('base'),
+      device: url.searchParams.get('device') ?? '',
+    });
+    respond(res, status, meta);
+    return;
+  }
+  respond(res, 405, { message: '不支持的请求方法。' });
 }
 
 // 按字节速率限制输出，用于模拟真实网络环境下的下载过程（0 表示不限速）。
@@ -172,12 +222,13 @@ function launcherOutdated(req, path, minVersion) {
   return launcherOnly && versionBelow(req.headers['x-djm-launcher'] ?? '0', minVersion);
 }
 
-function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, live = null, minLauncherVersion = null } = {}) {
+function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, live = null, saves = null, minLauncherVersion = null } = {}) {
   return async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (process.env.LAUNCHER_LOG) res.on('finish', () => console.log(`${req.method} ${req.url} ${res.statusCode}`));
     try {
-      const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const { pathname: path } = url;
 
       if (path === '/v1/catalog' && req.method === 'GET') {
         respond(res, 200, dev.catalogEntries());
@@ -208,6 +259,11 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
 
       if (launcherOutdated(req, path, minLauncherVersion)) {
         respond(res, 426, { message: OUTDATED });
+        return;
+      }
+
+      if (saves && (path === '/v1/me/saves' || path.startsWith('/v1/me/saves/'))) {
+        await handleSaves(req, res, url, lobby, saves);
         return;
       }
 
@@ -261,7 +317,7 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
       respond(res, 404, { message: '资源不存在。' });
     } catch (error) {
       if (res.headersSent || res.destroyed) return;
-      respond(res, error.status ?? 500, { message: error.status ? error.message : '服务暂时无法处理请求。' });
+      respond(res, error.status ?? 500, { ...error.extra, message: error.status ? error.message : '服务暂时无法处理请求。' });
       if (!error.status) console.error(error);
     }
   };
@@ -283,7 +339,8 @@ async function startServer({
   // 登录票据的签名私钥保存在数据目录（内存数据库的测试使用临时密钥）。
   const tickets = createTickets({ file: database === ':memory:' ? undefined : join(dataDir, 'ticket-key.pem') });
   const { lobby, close } = openLobby(database, { catalog: dev.catalogEntries, tickets, liveRooms: live.list });
-  const handler = handleRequests(lobby, { packageRate, launcherUpdates, dev, live, minLauncherVersion });
+  const saves = createCloudSaves({ dataDir, known: dev.has, canSave: (id) => Boolean(dev.savesOf(id)) });
+  const handler = handleRequests(lobby, { packageRate, launcherUpdates, dev, live, saves, minLauncherVersion });
   // HTTPS 同时提供 HTTP/2（启动器并行下载时复用一条连接）与 HTTP/1.1（发布工具、旧客户端）。
   // 流量窗口调大到 8 MB：默认 64 KB 在远距离连接上会把上传速度限制在每个往返 64 KB。
   const server = tls

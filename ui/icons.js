@@ -25,6 +25,8 @@
     bell: stroke('<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z"/><path d="M10 20.5h4"/>'),
     calendar: stroke('<rect x="4" y="5.5" width="16" height="14" rx="2"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'),
     chevron: stroke('<path d="M9.5 6l6 6-6 6"/>'),
+    cloud: stroke('<path d="M7.2 18.5h10.3a4 4 0 0 0 .7-7.94A6 6 0 0 0 6.6 9.2a4.7 4.7 0 0 0 .6 9.3z"/>'),
+    cloudUp: stroke('<path d="M7.2 18.5h10.3a4 4 0 0 0 .7-7.94A6 6 0 0 0 6.6 9.2a4.7 4.7 0 0 0 .6 9.3z"/><path d="M12 16.2v-5.4M9.7 12.9l2.3-2.3 2.3 2.3"/>'),
     arrowLeft: stroke('<path d="M14.5 6l-6 6 6 6"/>'),
   };
 })();
