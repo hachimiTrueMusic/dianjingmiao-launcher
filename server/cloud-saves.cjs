@@ -1,12 +1,15 @@
 'use strict';
 
-// 云存档（进阶功能）：玩家的游戏存档备份。启动器在启动游戏前比对、退出游戏后上传，见 docs/开发者接入文档.md「六」。
+// 云存档（进阶功能）：玩家的游戏存档备份。存档时机由游戏决定：游戏写完存档后通过启动器的本机接口请求上传，
+// 启动器在启动游戏前比对本地与云端，见 docs/开发者接入文档.md「六」。
 //
 // 一份存档是一个 DJMSAVE1 归档（格式见 parseArchive），所有时间以北京时间（+08:00）记录。
-// 每个玩家、每个游戏保留当前存档和之前的 HISTORY - 1 份。
+// 每个玩家、每个游戏保留当前存档和之前的 history - 1 份。
+// 上限（LIMITS）：单份大小与文件数、两次上传的最短间隔、每个北京时间自然日的上传次数，超出时返回 413 / 429。
 //
 // 数据目录 <dataDir>/saves/<playerId>/<gameId>/：
 //   index.json     [meta, …]（最新在前），meta 见 publicMeta
+//   usage.json     { day, count, lastAt }：当天（北京时间）的上传次数与上次上传时间
 //   <sha256>.bin   归档内容
 const { createHash, randomBytes } = require('node:crypto');
 const { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } = require('node:fs');
@@ -14,15 +17,30 @@ const { join } = require('node:path');
 
 const MAGIC = 'DJMSAVE1\n';
 const LIMITS = {
+  // 单份存档（归档）大小与文件数
   archiveBytes: 32 * 1024 ** 2,
   headerBytes: 1024 ** 2,
   files: 2000,
+  // 云端保留的份数（当前 + 历史）
   history: 3,
+  // 同一玩家、同一游戏两次上传的最短间隔
+  minIntervalMs: 60_000,
+  // 同一玩家、同一游戏每个北京时间自然日最多上传的次数
+  dailyUploads: 60,
   freeDiskBytes: 2 * 1024 ** 3,
 };
+const TRIGGERS = ['game', 'exit', 'manual'];
+
+// 公开给启动器和开发者的上限。
+const publicLimits = () => ({
+  maxBytes: LIMITS.archiveBytes, maxFiles: LIMITS.files, history: LIMITS.history,
+  minIntervalSeconds: LIMITS.minIntervalMs / 1000, dailyUploads: LIMITS.dailyUploads,
+});
 const SHA = /^[0-9a-f]{64}$/;
 const BEIJING = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/;
 const SAVE_ROOTS = ['appdata', 'localappdata', 'userprofile', 'documents', 'savedgames', 'install'];
+
+const clean = (value, max) => (typeof value === 'string' ? [...value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()].slice(0, max).join('') : '');
 
 function fail(status, message, extra) {
   return Object.assign(new Error(message), { status, extra });
@@ -95,7 +113,7 @@ function parseArchive(buffer) {
 function validateSaves(input) {
   if (input === undefined || input === null) return undefined;
   if (typeof input !== 'object' || Array.isArray(input)) throw fail(400, 'saves 需要 JSON 对象。');
-  const { root, include = [], exclude = [] } = input;
+  const { root, include = [], exclude = [], upload = 'game' } = input;
   const match = typeof root === 'string' && /^\{([a-z]+)\}((?:\/[^/]+)*)$/.exec(root);
   if (!match || !SAVE_ROOTS.includes(match[1]) || root.length > 200 || (match[2] && !safeSavePath(match[2].slice(1)))) {
     throw fail(400, `saves.root 需以 ${SAVE_ROOTS.map((r) => `{${r}}`).join('、')} 之一开头，后接 / 分隔的目录，例如 {appdata}/MyGame。`);
@@ -108,7 +126,9 @@ function validateSaves(input) {
   };
   // 存档放在安装目录下时必须指定 include：否则会把整个游戏当作存档。
   if (match[1] === 'install' && !match[2] && !include.length) throw fail(400, 'saves.root 为 {install} 时必须用 saves.include 指定存档文件。');
-  return { root, include: patterns(include, 'saves.include'), exclude: patterns(exclude, 'saves.exclude') };
+  // 上传时机：game = 游戏调用启动器的存档接口时（推荐）；exit = 游戏退出后（无法调用接口的游戏）。
+  if (upload !== 'game' && upload !== 'exit') throw fail(400, 'saves.upload 只能是 game 或 exit。');
+  return { root, include: patterns(include, 'saves.include'), exclude: patterns(exclude, 'saves.exclude'), upload };
 }
 
 // canSave(gameId)：游戏当前版本是否声明了存档位置（只有声明了的游戏可以上传）。
@@ -137,7 +157,35 @@ function createCloudSaves({ dataDir, canSave, known, now = () => Date.now() }) {
   const publicMeta = (meta) => meta && {
     gameId: meta.gameId, sha256: meta.sha256, fingerprint: meta.fingerprint, size: meta.size, files: meta.files,
     modifiedAt: meta.modifiedAt, uploadedAt: meta.uploadedAt, device: meta.device,
+    label: meta.label ?? '', trigger: meta.trigger ?? 'game',
   };
+
+  // 频率限制：两次上传的最短间隔、每天（北京时间）的次数。返回 null 表示允许，否则为需要等待的毫秒数。
+  function readUsage(dir) {
+    try {
+      return JSON.parse(readFileSync(join(dir, 'usage.json'), 'utf8'));
+    } catch {
+      return { day: '', count: 0, lastAt: 0 };
+    }
+  }
+
+  function waitFor(usage) {
+    const t = now();
+    const today = beijingTime(t).slice(0, 10);
+    const interval = usage.lastAt + LIMITS.minIntervalMs - t;
+    if (usage.day === today && usage.count >= LIMITS.dailyUploads) {
+      // 下一个北京时间零点。
+      const midnight = Date.parse(`${today}T00:00:00+08:00`) + 86_400_000;
+      return { wait: midnight - t, reason: `今天的云存档次数已用完（每天 ${LIMITS.dailyUploads} 次），北京时间明天 0 点后恢复。` };
+    }
+    if (interval > 0) return { wait: interval, reason: `存档上传太频繁（每 ${LIMITS.minIntervalMs / 1000} 秒最多一次）。` };
+    return null;
+  }
+
+  function throttled(limit) {
+    const retryAfter = Math.max(1, Math.ceil(limit.wait / 1000));
+    return fail(429, limit.reason, { retryAfter, nextAllowedAt: beijingTime(now() + limit.wait), limits: publicLimits() });
+  }
 
   // 玩家所有游戏的当前云存档。
   function list(playerId) {
@@ -158,24 +206,35 @@ function createCloudSaves({ dataDir, canSave, known, now = () => Date.now() }) {
   function get(playerId, gameId) {
     checkGame(gameId);
     const index = readIndex(dirFor(playerId, gameId));
-    return { current: publicMeta(index[0]) ?? null, history: index.slice(1).map(publicMeta) };
+    const limit = waitFor(readUsage(dirFor(playerId, gameId)));
+    return {
+      current: publicMeta(index[0]) ?? null,
+      history: index.slice(1).map(publicMeta),
+      limits: publicLimits(),
+      nextAllowedAt: limit ? beijingTime(now() + limit.wait) : null,
+    };
   }
 
   // 上传。base：上传方认为云端当前存档的指纹（没有云存档时为 "none"），与云端不一致时拒绝（409），
   // 避免两台电脑互相覆盖；上传方应让玩家重新选择。
-  function put(playerId, gameId, buffer, { base, device } = {}) {
+  // label：游戏给这次存档起的名字（如「第 3 关」），trigger：game | exit | manual。
+  function put(playerId, gameId, buffer, { base, device, label, trigger } = {}) {
     checkGame(gameId);
     if (!canSave(gameId)) throw fail(403, '这个游戏没有开启云存档。');
     if (typeof base !== 'string' || !(base === 'none' || SHA.test(base))) throw fail(400, '需要 base（云端当前存档的指纹，没有时为 none）。');
-    const parsed = parseArchive(buffer);
     const dir = dirFor(playerId, gameId);
+    const parsed = parseArchive(buffer);
     const index = readIndex(dir);
     const current = index[0];
     if ((current?.fingerprint ?? 'none') !== base) {
       throw fail(409, '云端存档已被其他设备更新。', { current: publicMeta(current) ?? null });
     }
     const print = fingerprint(parsed.files);
+    // 内容没变与冲突不计次，也不受频率限制。
     if (current && current.fingerprint === print) return { status: 200, meta: publicMeta(current) };
+    const usage = readUsage(dir);
+    const limit = waitFor(usage);
+    if (limit) throw throttled(limit);
     const disk = statfsSync(root);
     if (disk.bavail * disk.bsize - buffer.length < LIMITS.freeDiskBytes) throw fail(507, '服务器空间不足，请稍后再试。');
     const sha256 = createHash('sha256').update(buffer).digest('hex');
@@ -184,7 +243,8 @@ function createCloudSaves({ dataDir, canSave, known, now = () => Date.now() }) {
     const modifiedAt = Date.parse(parsed.modifiedAt) > now() + 300_000 ? uploadedAt : parsed.modifiedAt;
     const meta = {
       gameId, sha256, fingerprint: print, size: buffer.length, files: parsed.files.length,
-      modifiedAt, uploadedAt, device: typeof device === 'string' ? device.replace(/[\p{Cc}\p{Cf}]/gu, '').slice(0, 40) : '',
+      modifiedAt, uploadedAt, device: clean(device, 40),
+      label: clean(label, 40), trigger: TRIGGERS.includes(trigger) ? trigger : 'game',
     };
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${sha256}.bin`);
@@ -195,6 +255,9 @@ function createCloudSaves({ dataDir, canSave, known, now = () => Date.now() }) {
     }
     const next = [meta, ...index.filter((m) => m.sha256 !== sha256)].slice(0, LIMITS.history);
     writeIndex(dir, next);
+    const today = uploadedAt.slice(0, 10);
+    const counted = { day: today, count: (usage.day === today ? usage.count : 0) + 1, lastAt: now() };
+    writeFileSync(join(dir, 'usage.json'), JSON.stringify(counted));
     for (const old of index) {
       if (!next.some((m) => m.sha256 === old.sha256)) rmSync(join(dir, `${old.sha256}.bin`), { force: true });
     }
@@ -211,12 +274,20 @@ function createCloudSaves({ dataDir, canSave, known, now = () => Date.now() }) {
     return { size: statSync(path).size, open: (start, end) => createReadStream(path, { start, end }), meta: publicMeta(meta) };
   }
 
+  // 删除全部云存档。保留 usage.json：删除后重新上传仍计入当天次数。
   function remove(playerId, gameId) {
     checkGame(gameId);
-    rmSync(dirFor(playerId, gameId), { recursive: true, force: true });
+    const dir = dirFor(playerId, gameId);
+    let names = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) if (name !== 'usage.json') rmSync(join(dir, name), { recursive: true, force: true });
   }
 
   return { list, get, put, data, remove };
 }
 
-module.exports = { createCloudSaves, parseArchive, fingerprint, beijingTime, validateSaves, safeSavePath, LIMITS, MAGIC };
+module.exports = { createCloudSaves, parseArchive, fingerprint, beijingTime, validateSaves, safeSavePath, LIMITS, MAGIC, publicLimits };

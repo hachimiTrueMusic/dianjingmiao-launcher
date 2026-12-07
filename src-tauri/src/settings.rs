@@ -66,7 +66,7 @@ pub struct Settings {
     pub notify_update: bool,
     /// 有玩家上线时提醒的游戏 ID。
     pub notify_online: Vec<String>,
-    /// 云存档（进阶功能）：启动游戏前比对云端备份，退出游戏后上传。默认开启。
+    /// 云存档（进阶功能）：游戏请求时上传存档，启动游戏前比对云端备份。默认开启。
     pub cloud_save: bool,
     pub reserved: Vec<String>,
     pub selected_game: Option<String>,

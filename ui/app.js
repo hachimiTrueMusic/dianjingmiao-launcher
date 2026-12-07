@@ -464,14 +464,17 @@ function settingsModal(m) {
 }
 
 // ---------- 云存档（进阶功能） ----------
+// 存档点名称（游戏上传时给出，如「第 3 关」）。
+const saveLabel = (meta) => (meta?.label ? ` · ${esc(meta.label)}` : '');
+
 function saveSummary(item) {
   const { local, cloud } = item;
   if (item.error) return `<small class="error-text">${esc(item.error)}</small>`;
   if (local && cloud && local.fingerprint === cloud.fingerprint) {
-    return `<small><span class="online-dot"></span>已同步 · ${beijing(cloud.modifiedAt)}</small>`;
+    return `<small><span class="online-dot"></span>已同步 · ${beijing(cloud.modifiedAt)}${saveLabel(cloud)}</small>`;
   }
   const cloudText = !state.saves.online ? '暂时无法读取'
-    : cloud ? `${beijing(cloud.modifiedAt)}${cloud.device ? ` · ${esc(cloud.device)}` : ''}` : '无备份';
+    : cloud ? `${beijing(cloud.modifiedAt)}${saveLabel(cloud)}${cloud.device ? ` · ${esc(cloud.device)}` : ''}` : '无备份';
   return `<small>本地　${local ? beijing(local.modifiedAt) : '无存档'}</small><small>云端　${cloudText}</small>`;
 }
 
@@ -500,12 +503,12 @@ function cloudSaveSettings() {
   return `
     <p class="group-label">云端备份<span class="badge label-badge">进阶</span></p>
     <div class="group">
-      ${toggle('cloudSave', '启用云存档', '', '开始游戏前比对云端备份，不一致时按时间选择；退出游戏后自动上传')}
+      ${toggle('cloudSave', '启用云存档', '', '游戏保存时自动备份到云端；开始游戏前比对，不一致时按时间选择')}
     </div>
     ${state.me ? '' : '<p class="group-hint warn">登录电警喵账号后才能使用云存档。</p>'}
     <p class="group-label">游戏存档</p>
     <div class="group">${list}</div>
-    <p class="group-hint">时间均为北京时间。云端为每个游戏保留最近 3 份备份；用云端存档替换本地前，原本地存档会备份到启动器数据目录（每个游戏保留最近 5 份）。</p>
+    <p class="group-hint">时间均为北京时间。何时备份由游戏决定（通常在游戏保存时）。每份存档最大 32 MB；同一游戏每分钟最多上传 1 次、每天 60 次，太频繁的保存会合并，稍后上传最新的一份。云端为每个游戏保留最近 3 份备份；用云端存档替换本地前，原本地存档会备份到启动器数据目录（每个游戏保留最近 5 份）。</p>
     <div class="group" style="margin-top:12px">
       <div class="row"><span>被替换前的本地存档备份</span><button type="button" class="btn" data-action="save-backups">打开</button></div>
     </div>`;
@@ -538,7 +541,7 @@ function savesModal(m) {
     </button>`;
   const note = choice === 'cloud'
     ? '将下载云端存档替换本地存档。替换前，当前的本地存档会备份到启动器数据目录，可在「设置 → 云存档」中打开。'
-    : '保留这台电脑上的存档。退出游戏后，本地存档会上传并成为新的云端备份（云端仍保留之前的备份）。';
+    : '保留这台电脑上的存档。下次游戏保存时，本地存档会上传并成为新的云端备份（云端仍保留之前的备份）。';
   return {
     compact: true,
     wide: true,
@@ -547,7 +550,7 @@ function savesModal(m) {
       <p class="modal-sub">「${esc(g.name)}」的本地存档与云端备份不一致，请选择这次使用哪一份。</p>
       <div class="save-options">
         ${card('local', I.folder, '本地存档', local, local ? [`${local.files} 个文件 · ${saveBytes(local.size)}`, '这台电脑'] : ['这台电脑上还没有存档'])}
-        ${card('cloud', I.cloud, '云端备份', cloud, [`${cloud.files} 个文件 · ${saveBytes(cloud.size)}`, `上传于 ${beijing(cloud.uploadedAt)}${cloud.device ? ` · 来自 ${esc(cloud.device)}` : ''}`])}
+        ${card('cloud', I.cloud, '云端备份', cloud, [cloud.label ? `存档点：${esc(cloud.label)}` : '', `${cloud.files} 个文件 · ${saveBytes(cloud.size)}`, `上传于 ${beijing(cloud.uploadedAt)}${cloud.device ? ` · 来自 ${esc(cloud.device)}` : ''}`])}
       </div>
       <p class="save-note">${note}</p>
       <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">取消</button>
@@ -1187,8 +1190,10 @@ api.onGameStatus(({ games }) => {
 function saveResultText(gameId, result, manual = false) {
   const name = game(gameId)?.name ?? gameId;
   switch (result.status) {
-    case 'uploaded': return `「${name}」存档已备份到云端`;
+    case 'uploaded': return `「${name}」存档已备份到云端${result.label ? `（${result.label}）` : ''}`;
     case 'unchanged': return manual ? `「${name}」存档没有变化，云端已是最新` : '';
+    // 自动上传超出频率时会在冷却后自动补传，不提示。
+    case 'throttled': return manual ? `${result.message ?? '备份太频繁'}，${beijing(result.nextAllowedAt)} 后可以再备份` : '';
     case 'conflict': return `「${name}」的云端存档已被其他电脑更新，本次没有上传；下次开始游戏时可以选择`;
     case 'unsupported': return `「${name}」没有接入云存档`;
     default: return `「${name}」存档未能备份：${result.message ?? '请稍后重试'}`;

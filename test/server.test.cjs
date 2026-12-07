@@ -489,8 +489,10 @@ test('云存档：版本声明存档位置，校验占位符与 include', async 
   assert.equal(ok.status, 201);
   assert.equal(ok.body.cloudSave, true);
   const manifest = (await json(await call(server, '/v1/games/save-game/package'))).body;
-  assert.deepEqual(manifest.saves, { root: '{appdata}/我的游戏', include: ['saves', '*.cfg'], exclude: ['logs'] });
-  assert.equal((await release('1.0.1', { root: '{install}', include: ['saves'] })).status, 201);
+  assert.deepEqual(manifest.saves, { root: '{appdata}/我的游戏', include: ['saves', '*.cfg'], exclude: ['logs'], upload: 'game' });
+  assert.equal((await release('1.0.1', { root: '{appdata}/G', upload: 'sometimes' })).status, 400);
+  assert.equal((await release('1.0.1', { root: '{install}', include: ['saves'], upload: 'exit' })).status, 201);
+  assert.equal((await json(await call(server, '/v1/games/save-game/package'))).body.saves.upload, 'exit');
   // 新版本不再声明时，清单里也没有。
   assert.equal((await release('1.0.2')).status, 201);
   assert.equal((await json(await call(server, '/v1/games/save-game/package'))).body.saves, undefined);
@@ -500,17 +502,23 @@ test('云存档：上传、北京时间、多设备冲突、历史、下载与�
   const files = { 'Game.exe': Buffer.from('MZ') };
   const dataDir = await seedGame(tmp(t), { id: 'demo', files, saves: { root: '{appdata}/Demo' } });
   await seedGame(dataDir, { id: 'plain', files });
-  const server = await startServer({ database: ':memory:', dataDir });
+  // 假时钟：每次上传前前进 61 秒，避开两次上传的最短间隔（频率限制另有测试）。
+  let clock = Date.now();
+  const server = await startServer({ database: ':memory:', dataDir, clock: () => clock });
   t.after(() => server.close());
   const { loginSecret: secret } = (await json(await call(server, '/v1/accounts', { method: 'POST' }))).body;
   const { loginSecret: otherSecret } = (await json(await call(server, '/v1/accounts', { method: 'POST' }))).body;
-  const upload = (archive, base, key = secret, game = 'demo') => fetch(`${server.url}/v1/me/saves/${game}?base=${base}&device=${encodeURIComponent('客厅电脑')}`, {
+  const empty = (body) => assert.deepEqual({ current: body.current, history: body.history }, { current: null, history: [] });
+  const upload = (archive, base, key = secret, game = 'demo') => (clock += 61_000) && fetch(`${server.url}/v1/me/saves/${game}?base=${base}&device=${encodeURIComponent('客厅电脑')}`, {
     method: 'PUT', body: archive, headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/octet-stream' },
   });
 
   assert.equal((await call(server, '/v1/me/saves')).status, 401);
   assert.deepEqual((await json(await call(server, '/v1/me/saves', { secret }))).body, { saves: [] });
-  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret }))).body, { current: null, history: [] });
+  const fresh = (await json(await call(server, '/v1/me/saves/demo', { secret }))).body;
+  empty(fresh);
+  assert.deepEqual(fresh.limits, { maxBytes: 32 * 1024 ** 2, maxFiles: 2000, history: 3, minIntervalSeconds: 60, dailyUploads: 60 });
+  assert.equal(fresh.nextAllowedAt, null);
   assert.equal((await call(server, '/v1/me/saves/nope', { secret })).status, 404);
 
   // 没有声明存档的游戏不能上传；格式错误、缺少 base 被拒绝。
@@ -531,14 +539,16 @@ test('云存档：上传、北京时间、多设备冲突、历史、下载与�
   assert.equal(meta.modifiedAt, '2026-12-01T20:31:05+08:00');
   assert.match(meta.uploadedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$/);
   // 北京时间 = UTC + 8 小时。
-  assert.ok(Math.abs(Date.parse(meta.uploadedAt) - Date.now()) < 5000);
+  assert.ok(Math.abs(Date.parse(meta.uploadedAt) - clock) < 1000);
+  assert.equal(meta.trigger, 'game');
+  assert.equal(meta.label, '');
   assert.equal(new Date(Date.parse(meta.uploadedAt) + 8 * 3600_000).toISOString().slice(11, 19), meta.uploadedAt.slice(11, 19));
   // 指纹只取决于路径和内容（顺序无关）。
   const { fingerprint } = require('../server/cloud-saves.cjs');
   assert.equal(meta.fingerprint, fingerprint([{ path: 'cfg/options.ini', sha256: sha256('vol=3') }, { path: 'slot1.sav', sha256: sha256('level 1') }]));
 
   // 别的玩家看不到。
-  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret: otherSecret }))).body, { current: null, history: [] });
+  empty((await json(await call(server, '/v1/me/saves/demo', { secret: otherSecret }))).body);
 
   // 另一台设备以过时的 base 上传：409，并告诉它云端现在的存档。
   const stale = await json(await upload(saveArchive({ 'slot1.sav': 'level 9' }), 'none'));
@@ -572,8 +582,67 @@ test('云存档：上传、北京时间、多设备冲突、历史、下载与�
   assert.equal(future.body.modifiedAt, future.body.uploadedAt);
 
   assert.equal((await call(server, '/v1/me/saves/demo', { method: 'DELETE', secret })).status, 204);
-  assert.deepEqual((await json(await call(server, '/v1/me/saves/demo', { secret }))).body, { current: null, history: [] });
+  empty((await json(await call(server, '/v1/me/saves/demo', { secret }))).body);
+  assert.deepEqual((await json(await call(server, '/v1/me/saves', { secret }))).body, { saves: [] });
   assert.equal((await call(server, '/v1/me/saves/demo/data', { secret })).status, 404);
+});
+
+test('云存档：存档点名称、两次上传的最短间隔与每天次数上限（北京时间）', async (t) => {
+  const files = { 'Game.exe': Buffer.from('MZ') };
+  const dataDir = await seedGame(tmp(t), { id: 'demo', files, saves: { root: '{appdata}/Demo' } });
+  // 北京时间 2026-12-02 08:00。
+  let clock = Date.parse('2026-12-02T08:00:00+08:00');
+  const server = await startServer({ database: ':memory:', dataDir, clock: () => clock });
+  t.after(() => server.close());
+  const { loginSecret: secret } = (await json(await call(server, '/v1/accounts', { method: 'POST' }))).body;
+  let base = 'none';
+  let n = 0;
+  const upload = async (query = '') => {
+    n += 1;
+    const res = await fetch(`${server.url}/v1/me/saves/demo?base=${base}${query}`, {
+      method: 'PUT', body: saveArchive({ 'slot.sav': `save ${n}` }, '2026-12-01T00:00:00+08:00'), headers: { Authorization: `Bearer ${secret}` },
+    });
+    const out = { status: res.status, retryAfter: res.headers.get('retry-after'), body: await res.json() };
+    if (out.status === 201) base = out.body.fingerprint;
+    return out;
+  };
+
+  const first = await upload(`&label=${encodeURIComponent('第 3 关 Boss 前')}&trigger=exit`);
+  assert.equal(first.status, 201);
+  assert.equal(first.body.label, '第 3 关 Boss 前');
+  assert.equal(first.body.trigger, 'exit');
+  // 60 秒内再次上传：429，告诉启动器什么时候可以再传（北京时间）。
+  clock += 30_000;
+  const soon = await upload();
+  assert.equal(soon.status, 429);
+  assert.equal(soon.retryAfter, '30');
+  assert.equal(soon.body.retryAfter, 30);
+  assert.equal(soon.body.nextAllowedAt, '2026-12-02T08:01:00+08:00');
+  assert.match(soon.body.message, /太频繁/);
+  assert.equal((await json(await call(server, '/v1/me/saves/demo', { secret }))).body.nextAllowedAt, '2026-12-02T08:01:00+08:00');
+  // 内容没变的上传不受限制，也不计次。
+  const same = await fetch(`${server.url}/v1/me/saves/demo?base=${base}`, {
+    method: 'PUT', body: saveArchive({ 'slot.sav': 'save 1' }), headers: { Authorization: `Bearer ${secret}` },
+  });
+  assert.equal(same.status, 200);
+  clock += 31_000;
+  assert.equal((await upload()).status, 201);
+
+  // 当天用完 60 次后 429；删除云存档不会重置次数；北京时间零点后恢复。
+  for (let i = 2; i < 60; i += 1) {
+    clock += 60_000;
+    assert.equal((await upload()).status, 201, `第 ${i + 1} 次`);
+  }
+  clock += 60_000;
+  const over = await upload();
+  assert.equal(over.status, 429);
+  assert.match(over.body.message, /今天/);
+  assert.equal(over.body.nextAllowedAt, '2026-12-03T00:00:00+08:00');
+  assert.equal((await call(server, '/v1/me/saves/demo', { method: 'DELETE', secret })).status, 204);
+  base = 'none';
+  assert.equal((await upload()).status, 429);
+  clock = Date.parse('2026-12-03T00:00:00+08:00');
+  assert.equal((await upload()).status, 201);
 });
 
 test('云存档：旧版启动器收到 426', async (t) => {

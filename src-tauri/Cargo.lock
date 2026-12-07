@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "dianjingmiao-launcher"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "futures-util",
  "hex",

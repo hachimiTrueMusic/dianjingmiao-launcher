@@ -4,6 +4,7 @@ mod catalog;
 mod cloud_save;
 mod installer;
 mod launcher_update;
+mod save_api;
 mod settings;
 
 use installer::{Event, GameManager, GameSpec, GameState};
@@ -53,7 +54,36 @@ struct AppState {
     save_records: cloud_save::SyncRecords,
     /// 正在同步存档的游戏（上传未完成时不比对、不启动）。
     syncing: Mutex<HashSet<String>>,
+    /// 游戏存档接口（本机），启动失败时为 None。
+    save_api: Mutex<Option<Arc<save_api::SaveApi>>>,
+    /// 等待上传的存档：游戏 ID → 上传任务。
+    save_jobs: Mutex<HashMap<String, SaveJob>>,
 }
+
+/// 一个游戏的存档上传任务。游戏请求上传后等待 SAVE_DEBOUNCE_MS 再打包（游戏可能还在写其他文件），
+/// 冷却期（两次上传的最短间隔，或服务端返回的 429）内的多次请求合并为一次，冷却结束后上传最新的存档。
+#[derive(Default)]
+struct SaveJob {
+    /// 等待上传：(存档点名称, 触发方式)。
+    pending: Option<(String, &'static str)>,
+    /// 计划上传的时刻（毫秒）。
+    due: i64,
+    /// 冷却结束的时刻（毫秒）。
+    not_before: i64,
+    worker: bool,
+    uploading: bool,
+    failures: u32,
+    /// 上一次上传的结果。
+    last: Value,
+}
+
+/// 游戏请求上传后等待的时间（合并短时间内的多次请求）。
+const SAVE_DEBOUNCE_MS: i64 = 2_000;
+/// 两次上传的最短间隔（与服务端一致，服务端返回 429 时以服务端为准）。
+const SAVE_MIN_INTERVAL_MS: i64 = 60_000;
+/// 网络失败后重试的间隔与次数。
+const SAVE_RETRY_MS: i64 = 60_000;
+const SAVE_RETRIES: u32 = 3;
 
 impl AppState {
     fn settings(&self) -> Settings {
@@ -247,10 +277,26 @@ fn game_ended(app: &AppHandle, game_id: &str) {
     if state.settings().restore_after_game {
         show_main(app);
     }
-    if state.settings().cloud_save {
-        let handle = app.clone();
-        let id = game_id.to_string();
-        tauri::async_runtime::spawn(async move { upload_after_game(&handle, &id).await });
+    if let Some(api) = state.save_api.lock().unwrap().as_ref() {
+        api.revoke(game_id);
+    }
+    if !state.settings().cloud_save || save_secret(&state).is_none() {
+        return;
+    }
+    match state.games.save_target(game_id) {
+        // 声明 upload: exit 的游戏：退出后上传。
+        Some((spec, _, _)) if spec.upload_on_exit() => {
+            queue_save(app, game_id, String::new(), "exit", true);
+        }
+        // 其他游戏只上传游戏请求过的存档：还在等待合并的，退出后立即上传（冷却中则冷却结束后）。
+        Some(_) => {
+            if let Some(job) = state.save_jobs.lock().unwrap().get_mut(game_id) {
+                if job.pending.is_some() {
+                    job.due = cloud_save::now_ms().max(job.not_before);
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -292,58 +338,193 @@ async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Result<T, String> + 
     tauri::async_runtime::spawn_blocking(task).await.map_err(|e| e.to_string())?
 }
 
-/// 上传本地存档（与上次同步时没有变化、或本地没有存档时不上传）。
-/// 返回 { status: uploaded | unchanged | conflict | unsupported, local, cloud }；云端已被其他设备更新时为 conflict。
-async fn upload_saves(state: &AppState, game_id: &str) -> Result<Value, String> {
+/// 上传本地存档（与上次同步时没有变化、或本地没有存档时不上传）。label：存档点名称，trigger：game | exit | manual。
+/// 返回 { status, local, cloud }，status = uploaded | unchanged | conflict | throttled | error | unsupported：
+/// conflict 为云端已被其他设备更新；throttled 为超出上传频率（附 message、nextAllowedAt、retryAfterMs）；
+/// error 为本地存档无法打包（如超过大小上限，retry: false）。网络等可以重试的失败返回 Err。
+async fn upload_saves(state: &AppState, game_id: &str, label: &str, trigger: &str) -> Result<Value, String> {
     let Some(scope) = save_scope(state, game_id)? else { return Ok(json!({ "status": "unsupported" })) };
     let secret = save_secret(state).ok_or("登录后才能使用云存档。")?;
     let _guard = Syncing::begin(state, game_id).await;
     let base = state.save_records.base(game_id);
-    let (archive, snapshot) = blocking(move || cloud_save::pack(&scope)).await?;
+    let (archive, snapshot) = match blocking(move || cloud_save::pack(&scope)).await {
+        Ok(packed) => packed,
+        Err(message) => return Ok(json!({ "status": "error", "message": message, "retry": false })),
+    };
     if snapshot.is_empty() || snapshot.fingerprint == base {
         return Ok(json!({ "status": "unchanged", "local": snapshot.summary() }));
     }
     let api = cloud_save::Api { http: &state.http, server: &state.config.server.url, secret: &secret };
-    match api.upload(game_id, &base, &cloud_save::device_name(), archive).await {
+    let device = cloud_save::device_name();
+    let info = cloud_save::UploadInfo { device: &device, label, trigger };
+    match api.upload(game_id, &base, &info, archive).await {
         Ok(meta) => {
             state.save_records.set(game_id, meta.get("fingerprint").and_then(Value::as_str).unwrap_or(&snapshot.fingerprint));
             Ok(json!({ "status": "uploaded", "local": snapshot.summary(), "cloud": meta }))
         }
         Err(cloud_save::UploadError::Conflict(current)) => Ok(json!({ "status": "conflict", "local": snapshot.summary(), "cloud": current })),
+        Err(cloud_save::UploadError::Throttled { wait_ms, next, message }) => Ok(json!({
+            "status": "throttled", "message": message, "nextAllowedAt": next, "retryAfterMs": wait_ms, "local": snapshot.summary(),
+        })),
         Err(cloud_save::UploadError::Failed(message)) => Err(message),
     }
 }
 
-/// 游戏退出后自动上传，结果交给界面提示；启动器在后台时，失败和冲突以系统通知提醒。
-async fn upload_after_game(app: &AppHandle, game_id: &str) {
+/// 上传任务的状态（游戏查询、请求上传时返回）：status = idle | scheduled | uploading。
+fn save_job_status(job: &SaveJob, now: i64) -> Value {
+    let status = if job.uploading {
+        "uploading"
+    } else if job.pending.is_some() {
+        "scheduled"
+    } else {
+        "idle"
+    };
+    json!({
+        "status": status,
+        "uploadAt": job.pending.as_ref().map(|_| cloud_save::beijing_iso(job.due.max(now))),
+        "nextAllowedAt": (job.not_before > now).then(|| cloud_save::beijing_iso(job.not_before)),
+        "last": job.last,
+    })
+}
+
+/// 安排上传（游戏请求、游戏退出）：立即或在合并等待后上传，冷却中则冷却结束后上传最新的存档。
+fn queue_save(app: &AppHandle, game_id: &str, label: String, trigger: &'static str, immediate: bool) -> Value {
     let state = app.state::<AppState>();
-    if save_secret(&state).is_none() {
-        return;
+    let now = cloud_save::now_ms();
+    let mut jobs = state.save_jobs.lock().unwrap();
+    let job = jobs.entry(game_id.to_string()).or_default();
+    job.pending = Some((label, trigger));
+    job.failures = 0;
+    job.due = (now + if immediate { 0 } else { SAVE_DEBOUNCE_MS }).max(job.not_before);
+    if !job.worker {
+        job.worker = true;
+        let handle = app.clone();
+        let id = game_id.to_string();
+        tauri::async_runtime::spawn(async move { save_worker(handle, id).await });
     }
-    let result = upload_saves(&state, game_id).await;
-    let name = state.game_name(game_id);
-    let alert = match &result {
-        Ok(value) if value["status"] == "conflict" => Some(format!("「{name}」的云端存档已被其他电脑更新，本次存档没有上传。下次开始游戏时可以选择使用哪一份。")),
-        Err(message) => Some(format!("「{name}」的存档没有备份到云端：{message}")),
-        _ => None,
-    };
-    let payload = match result {
-        Ok(value) => value,
-        Err(message) => json!({ "status": "error", "message": message }),
-    };
-    if payload["status"] == "unsupported" {
-        return;
-    }
-    let _ = app.emit("cloud-save", (game_id, &payload));
-    if let Some(alert) = alert {
-        if !main_focused(app) {
-            notify(app, alert);
+    save_job_status(job, now)
+}
+
+/// 执行一个游戏的上传任务，直到没有等待上传的存档。
+async fn save_worker(app: AppHandle, game_id: String) {
+    let state = app.state::<AppState>();
+    loop {
+        let next = {
+            let mut jobs = state.save_jobs.lock().unwrap();
+            let Some(job) = jobs.get_mut(&game_id) else { return };
+            let wait = job.due - cloud_save::now_ms();
+            if job.pending.is_none() {
+                job.worker = false;
+                return;
+            }
+            if wait > 0 {
+                Err(wait)
+            } else {
+                job.uploading = true;
+                Ok(job.pending.take().unwrap_or_default())
+            }
+        };
+        let (label, trigger) = match next {
+            Ok(work) => work,
+            // 分段等待：期间可能有新的请求，游戏退出时也会提前。
+            Err(wait) => {
+                tokio::time::sleep(Duration::from_millis(wait.clamp(1, 1_000) as u64)).await;
+                continue;
+            }
+        };
+        let result = if state.settings().cloud_save {
+            upload_saves(&state, &game_id, &label, trigger).await
+        } else {
+            Ok(json!({ "status": "disabled" }))
+        };
+        let now = cloud_save::now_ms();
+        let mut payload = result.unwrap_or_else(|message| json!({ "status": "error", "message": message }));
+        let gave_up;
+        {
+            let mut jobs = state.save_jobs.lock().unwrap();
+            let job = jobs.entry(game_id.clone()).or_default();
+            job.uploading = false;
+            match payload["status"].as_str() {
+                Some("uploaded") => {
+                    job.not_before = now + SAVE_MIN_INTERVAL_MS;
+                    job.failures = 0;
+                }
+                Some("throttled") => {
+                    job.not_before = now + payload["retryAfterMs"].as_i64().unwrap_or(SAVE_MIN_INTERVAL_MS);
+                    // 冷却期间没有新的请求时，冷却结束后再传这一份。
+                    if job.pending.is_none() {
+                        job.pending = Some((label.clone(), trigger));
+                    }
+                    job.due = job.due.max(job.not_before);
+                }
+                Some("error") if payload["retry"] != false => {
+                    job.failures += 1;
+                    if job.failures < SAVE_RETRIES && job.pending.is_none() {
+                        job.pending = Some((label.clone(), trigger));
+                        job.due = now + SAVE_RETRY_MS;
+                    }
+                }
+                _ => {}
+            }
+            gave_up = payload["status"] == "error" && job.pending.is_none();
+            payload["label"] = json!(label);
+            payload["trigger"] = json!(trigger);
+            payload["at"] = json!(cloud_save::beijing_iso(now));
+            // 给游戏看的上次结果只保留要点。
+            job.last = json!({
+                "status": payload["status"], "at": payload["at"], "label": payload["label"], "trigger": payload["trigger"],
+                "message": payload.get("message"), "nextAllowedAt": payload.get("nextAllowedAt"),
+            });
+        }
+        if matches!(payload["status"].as_str(), Some("unsupported" | "disabled")) {
+            continue;
+        }
+        let _ = app.emit("cloud-save", (&game_id, &payload));
+        // 启动器在后台时，冲突与最终失败以系统通知提醒（超出频率会自动顺延，不提醒）。
+        let name = state.game_name(&game_id);
+        let alert = match payload["status"].as_str() {
+            Some("conflict") => Some(format!("「{name}」的云端存档已被其他电脑更新，本次存档没有上传。下次开始游戏时可以选择使用哪一份。")),
+            Some("error") if gave_up => Some(format!("「{name}」的存档没有备份到云端：{}", payload["message"].as_str().unwrap_or_default())),
+            _ => None,
+        };
+        if let Some(alert) = alert {
+            if !main_focused(&app) {
+                notify(&app, alert);
+            }
         }
     }
 }
 
+/// 游戏通过存档接口发来的请求。
+async fn game_save_call(app: &AppHandle, game_id: &str, call: save_api::Call) -> (u16, Value) {
+    let state = app.state::<AppState>();
+    let limits = json!({
+        "minIntervalSeconds": SAVE_MIN_INTERVAL_MS / 1000,
+        "maxBytes": cloud_save::MAX_ARCHIVE_BYTES,
+        "maxFiles": cloud_save::MAX_FILES,
+    });
+    let unavailable = if !state.settings().cloud_save {
+        Some(("disabled", "玩家关闭了云存档，存档只保存在本地。"))
+    } else if save_secret(&state).is_none() {
+        Some(("signed-out", "玩家没有登录，存档只保存在本地。"))
+    } else {
+        None
+    };
+    let (code, mut body) = match (call, unavailable) {
+        (_, Some((status, message))) => (200, json!({ "status": status, "message": message })),
+        (save_api::Call::Status, None) => {
+            let now = cloud_save::now_ms();
+            let jobs = state.save_jobs.lock().unwrap();
+            (200, jobs.get(game_id).map(|job| save_job_status(job, now)).unwrap_or_else(|| json!({ "status": "idle", "last": null })))
+        }
+        (save_api::Call::Save { label }, None) => (202, queue_save(app, game_id, label, "game", false)),
+    };
+    body["limits"] = limits;
+    (code, body)
+}
+
 /// 启动前比对本地存档与云端备份。返回 { status, local, cloud }：
-/// status = disabled | unsupported | signed-out | offline | error | synced | local-only | conflict。
+/// status = disabled | unsupported | signed-out | offline | error | synced | local-only | local-newer | conflict。
 /// conflict（包括本地没有存档而云端有）时由玩家在界面上按时间选择，然后调用 cloud_save_resolve。
 #[tauri::command]
 async fn cloud_save_check(state: State<'_, AppState>, game_id: String) -> CmdResult<Value> {
@@ -373,6 +554,9 @@ async fn cloud_save_check(state: State<'_, AppState>, game_id: String) -> CmdRes
     } else if cloud.is_null() {
         state.save_records.set(&game_id, cloud_save::NONE);
         "local-only"
+    } else if !local.is_empty() && cloud_base == state.save_records.base(&game_id) {
+        // 云端仍是上次同步的那份，只是本地有了新进度（还没上传）：不需要选择。
+        "local-newer"
     } else {
         "conflict"
     };
@@ -412,7 +596,12 @@ async fn cloud_save_upload(state: State<'_, AppState>, game_id: String) -> CmdRe
     if state.running.lock().unwrap().contains(&game_id) {
         return Err("请先退出游戏再备份。".into());
     }
-    Ok(upload_saves(&state, &game_id).await?)
+    let result = upload_saves(&state, &game_id, "", "manual").await?;
+    if result["status"] == "uploaded" {
+        let mut jobs = state.save_jobs.lock().unwrap();
+        jobs.entry(game_id.clone()).or_default().not_before = cloud_save::now_ms() + SAVE_MIN_INTERVAL_MS;
+    }
+    Ok(result)
 }
 
 /// 设置页：已安装且接入了云存档的游戏，各自的本地存档与云端备份。
@@ -686,7 +875,7 @@ fn game_open_folder(app: AppHandle, state: State<'_, AppState>, game_id: String)
 /// DJM_TICKET 登录票据、DJM_PLAYER_ID 玩家 ID、DJM_NICKNAME 昵称、DJM_JOIN 要加入的房间、DJM_SERVER 启动器服务地址。
 /// 未登录或服务不可用时只给 DJM_SERVER（和 DJM_JOIN），游戏应能以游客身份继续。
 /// 云存档开启且游戏声明了存档位置时：DJM_CLOUD_SAVE=1、DJM_SAVE_DIR 为存档目录。
-async fn launch_env(state: &AppState, game_id: &str, join: Option<&str>) -> Vec<(&'static str, String)> {
+async fn launch_env(state: &AppState, game_id: &str, join: Option<&str>, web: bool) -> Vec<(&'static str, String)> {
     let mut env = vec![("DJM_SERVER", state.config.server.url.clone()), ("DJM_LAUNCHER", "1".to_string())];
     if let Some(room) = join {
         env.push(("DJM_JOIN", room.to_string()));
@@ -695,6 +884,11 @@ async fn launch_env(state: &AppState, game_id: &str, join: Option<&str>) -> Vec<
         if let Ok(Some(scope)) = save_scope(state, game_id) {
             env.push(("DJM_CLOUD_SAVE", "1".to_string()));
             env.push(("DJM_SAVE_DIR", scope.root.to_string_lossy().into_owned()));
+            // 存档接口：游戏写完存档后请求上传（网页游戏的存档在浏览器存储中，不提供）。
+            if let (false, Some(api)) = (web, state.save_api.lock().unwrap().as_ref()) {
+                env.push(("DJM_SAVE_API", api.url()));
+                env.push(("DJM_SAVE_TOKEN", api.issue(game_id)));
+            }
         }
     }
     if state.secret.lock().unwrap().is_empty() {
@@ -725,7 +919,7 @@ async fn game_launch(app: AppHandle, state: State<'_, AppState>, game_id: String
     if state.syncing.lock().unwrap().contains(&game_id) {
         return Err("正在同步存档，请稍候。".into());
     }
-    let env = launch_env(&state, &game_id, join.as_deref()).await;
+    let env = launch_env(&state, &game_id, join.as_deref(), target.web).await;
     if state.running.lock().unwrap().contains(&game_id) {
         return Err("游戏正在运行。".into());
     }
@@ -953,6 +1147,22 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         last_refresh: Mutex::new(None),
         save_records,
         syncing: Mutex::new(HashSet::new()),
+        save_api: Mutex::new(None),
+        save_jobs: Mutex::new(HashMap::new()),
+    });
+
+    // 游戏存档接口（本机）。
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let caller = handle.clone();
+        let handler: save_api::Handler = Arc::new(move |game_id, call| {
+            let app = caller.clone();
+            Box::pin(async move { game_save_call(&app, &game_id, call).await })
+        });
+        match save_api::SaveApi::start(handler) {
+            Ok(api) => *handle.state::<AppState>().save_api.lock().unwrap() = Some(api),
+            Err(error) => eprintln!("存档接口启动失败：{error}"),
+        }
     });
 
     let main = app.get_webview_window("main").ok_or("main window")?;

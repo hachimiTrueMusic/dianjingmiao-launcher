@@ -1,6 +1,6 @@
 [package]
 name = "dianjingmiao-launcher"
-version = "1.0.7"
+version = "1.0.8"
 description = "电警喵游戏启动器"
 edition = "2021"
 
@@ -26,7 +26,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
-tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "sync", "macros", "rt-multi-thread", "process"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "sync", "macros", "rt-multi-thread", "process", "net"] }
 url = "2.5.9"
 
 [profile.release]

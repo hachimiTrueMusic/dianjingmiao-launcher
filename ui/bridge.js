@@ -75,7 +75,7 @@
     onLauncherUpdateProgress: subscribe('launcher-update-progress'),
     // 每分钟一次的各游戏在线人数（GET /v1/game-status 的结果）。
     onGameStatus: subscribe('game-status'),
-    // 游戏退出后自动上传存档的结果：(gameId, { status: uploaded | unchanged | conflict | error, … })。
+    // 自动上传存档（游戏请求或退出后）的结果：(gameId, { status: uploaded | unchanged | conflict | throttled | error, label, trigger, at, … })。
     onCloudSave: subscribe('cloud-save'),
   };
 })();

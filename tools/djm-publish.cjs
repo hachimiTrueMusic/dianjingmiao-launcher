@@ -177,7 +177,10 @@ async function cmdRelease(version, notes, dryRun) {
   console.log(`正在计算 ${entries.length} 个文件的哈希…`);
   const files = await hashAll(entries);
   console.log(`版本 ${version}：${files.length} 个文件，共 ${mb(files.reduce((n, f) => n + f.size, 0))}，启动 ${config.exe} ${(config.args ?? []).join(' ')}`);
-  if (config.saves) console.log(`云存档：${config.saves.root}${config.saves.include?.length ? `（包含 ${config.saves.include.join('、')}）` : ''}`);
+  if (config.saves) {
+    const when = config.saves.upload === 'exit' ? '游戏退出后上传' : '游戏请求 DJM_SAVE_API 时上传';
+    console.log(`云存档：${config.saves.root}${config.saves.include?.length ? `（包含 ${config.saves.include.join('、')}）` : ''}，${when}`);
+  }
   if (dryRun) {
     for (const f of files) console.log(`  ${f.path}  ${f.size}`);
     console.log('（--dry-run：没有上传）');

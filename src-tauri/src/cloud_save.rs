@@ -29,6 +29,23 @@ pub struct SaveSpec {
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// 上传时机：game = 游戏调用启动器存档接口时（默认）；exit = 游戏退出后。
+    #[serde(default = "upload_on_game", skip_serializing_if = "is_game")]
+    pub upload: String,
+}
+
+fn upload_on_game() -> String {
+    "game".into()
+}
+
+fn is_game(value: &String) -> bool {
+    value == "game"
+}
+
+impl SaveSpec {
+    pub fn upload_on_exit(&self) -> bool {
+        self.upload == "exit"
+    }
 }
 
 pub const SPEC_FILE: &str = "saves.json";
@@ -492,7 +509,16 @@ pub struct Api<'a> {
 pub enum UploadError {
     /// 云端已被其他设备更新（服务端返回的当前存档）。
     Conflict(Value),
+    /// 超出上传频率（两次上传的最短间隔或每天的次数）：wait_ms 后可以再传，next 为北京时间。
+    Throttled { wait_ms: i64, next: String, message: String },
     Failed(String),
+}
+
+/// 一次上传附带的信息：存档点名称（游戏给出，可以为空）与触发方式（game | exit | manual）。
+pub struct UploadInfo<'a> {
+    pub device: &'a str,
+    pub label: &'a str,
+    pub trigger: &'a str,
 }
 
 fn offline() -> String {
@@ -554,9 +580,13 @@ impl Api<'_> {
         Ok(bytes.to_vec())
     }
 
-    pub async fn upload(&self, game_id: &str, base: &str, device: &str, archive: Vec<u8>) -> Result<Value, UploadError> {
+    pub async fn upload(&self, game_id: &str, base: &str, info: &UploadInfo<'_>, archive: Vec<u8>) -> Result<Value, UploadError> {
         let mut url = url::Url::parse(&format!("{}{}", self.server, Self::game_path(game_id))).map_err(|e| UploadError::Failed(e.to_string()))?;
-        url.query_pairs_mut().append_pair("base", base).append_pair("device", device);
+        url.query_pairs_mut()
+            .append_pair("base", base)
+            .append_pair("device", info.device)
+            .append_pair("label", info.label)
+            .append_pair("trigger", info.trigger);
         let response = self
             .http
             .put(url)
@@ -571,6 +601,15 @@ impl Api<'_> {
         if response.status() == reqwest::StatusCode::CONFLICT {
             let body: Value = response.json().await.unwrap_or(Value::Null);
             return Err(UploadError::Conflict(body.get("current").cloned().unwrap_or(Value::Null)));
+        }
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            let seconds = body.get("retryAfter").and_then(Value::as_i64).unwrap_or(60).clamp(1, 86_400);
+            return Err(UploadError::Throttled {
+                wait_ms: seconds * 1000,
+                next: body.get("nextAllowedAt").and_then(Value::as_str).map(String::from).unwrap_or_else(|| beijing_iso(now_ms() + seconds * 1000)),
+                message: body.get("message").and_then(Value::as_str).unwrap_or("存档上传太频繁。").to_string(),
+            });
         }
         if !response.status().is_success() {
             return Err(UploadError::Failed(error_message(response).await));
@@ -597,7 +636,7 @@ mod tests {
     use super::*;
 
     fn spec(root: &str, include: &[&str], exclude: &[&str]) -> SaveSpec {
-        SaveSpec { root: root.into(), include: include.iter().map(|s| s.to_string()).collect(), exclude: exclude.iter().map(|s| s.to_string()).collect() }
+        SaveSpec { root: root.into(), include: include.iter().map(|s| s.to_string()).collect(), exclude: exclude.iter().map(|s| s.to_string()).collect(), upload: "game".into() }
     }
 
     #[test]

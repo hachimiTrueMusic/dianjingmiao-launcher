@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: 电警喵启动器 API
-  version: 0.8.0
+  version: 0.9.0
   description: >-
     Launcher service: game catalog, install manifests and downloads, developer
     publishing, launcher self-update, unified player accounts (player ID +
@@ -198,19 +198,25 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [current, history]
+                required: [current, history, limits, nextAllowedAt]
                 properties:
                   current:
                     oneOf: [{$ref: '#/components/schemas/CloudSave'}, {type: 'null'}]
                   history: {type: array, items: {$ref: '#/components/schemas/CloudSave'}}
+                  limits: {$ref: '#/components/schemas/CloudSaveLimits'}
+                  nextAllowedAt:
+                    description: When the next upload is allowed (cooling down or daily quota used up); null when an upload is allowed now
+                    oneOf: [{$ref: '#/components/schemas/BeijingTime'}, {type: 'null'}]
         default: {$ref: '#/components/responses/Error'}
     put:
       operationId: uploadCloudSave
-      summary: Upload a DJMSAVE1 archive. Rejected with 409 when base does not match the current cloud save (another device uploaded first).
+      summary: Upload a DJMSAVE1 archive. Rejected with 409 when base does not match the current cloud save (another device uploaded first), and with 429 when uploading too often (once per 60 seconds, 60 per Beijing-time day per player and game). Unchanged content (200) and conflicts are not rate limited.
       security: [{loginSecret: []}]
       parameters:
         - {name: base, in: query, required: true, schema: {type: string, pattern: '^(none|[0-9a-f]{64})$'}, description: Fingerprint of the cloud save the uploader last synced with; none when there was none}
         - {name: device, in: query, schema: {type: string, maxLength: 40}, description: Computer name shown to the player}
+        - {name: label, in: query, schema: {type: string, maxLength: 40}, description: Save point name given by the game, e.g. 第 3 关}
+        - {name: trigger, in: query, schema: {type: string, enum: [game, exit, manual], default: game}, description: What started the upload}
       requestBody:
         required: true
         description: '"DJMSAVE1\n" + one-line JSON header {v: 1, modifiedAt, files: [{path, size, sha256, modifiedAt}]} + "\n" + file contents in header order. At most 32 MB and 2000 files.'
@@ -239,6 +245,20 @@ paths:
                   message: {type: string}
                   current: {$ref: '#/components/schemas/CloudSave'}
         '413': {description: Archive larger than 32 MB}
+        '429':
+          description: Uploading too often. Retry after the Retry-After header (seconds).
+          headers:
+            Retry-After: {schema: {type: integer}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, retryAfter, nextAllowedAt, limits]
+                properties:
+                  message: {type: string}
+                  retryAfter: {type: integer, description: Seconds}
+                  nextAllowedAt: {$ref: '#/components/schemas/BeijingTime'}
+                  limits: {$ref: '#/components/schemas/CloudSaveLimits'}
         default: {$ref: '#/components/responses/Error'}
     delete:
       operationId: deleteCloudSave
@@ -583,6 +603,16 @@ components:
         root: {type: string, pattern: '^\{(appdata|localappdata|userprofile|documents|savedgames|install)\}(/[^/]+)*$', example: '{appdata}/MyGame'}
         include: {type: array, maxItems: 32, items: {type: string}, description: Files or folders to back up (* is a wildcard); all files when empty}
         exclude: {type: array, maxItems: 32, items: {type: string}}
+        upload: {type: string, enum: [game, exit], default: game, description: 'game: upload when the game asks the launcher (DJM_SAVE_API); exit: upload after every game exit'}
+    CloudSaveLimits:
+      type: object
+      required: [maxBytes, maxFiles, history, minIntervalSeconds, dailyUploads]
+      properties:
+        maxBytes: {type: integer, example: 33554432}
+        maxFiles: {type: integer, example: 2000}
+        history: {type: integer, example: 3, description: Backups kept per player and game}
+        minIntervalSeconds: {type: integer, example: 60}
+        dailyUploads: {type: integer, example: 60, description: Per Beijing-time calendar day}
     BeijingTime:
       type: string
       pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$'
@@ -599,6 +629,8 @@ components:
         modifiedAt: {$ref: '#/components/schemas/BeijingTime'}
         uploadedAt: {$ref: '#/components/schemas/BeijingTime'}
         device: {type: string}
+        label: {type: string, description: Save point name given by the game (may be empty)}
+        trigger: {type: string, enum: [game, exit, manual]}
     LiveRoom:
       type: object
       required: [kind, roomId, gameId, title, note, createdAt, players, maxPlayers, status, joinable]

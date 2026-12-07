@@ -112,6 +112,8 @@ async function handleSaves(req, res, url, lobby, saves) {
     const { status, meta } = saves.put(playerId, gameId, body, {
       base: url.searchParams.get('base'),
       device: url.searchParams.get('device') ?? '',
+      label: url.searchParams.get('label') ?? '',
+      trigger: url.searchParams.get('trigger') ?? 'game',
     });
     respond(res, status, meta);
     return;
@@ -317,6 +319,7 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
       respond(res, 404, { message: '资源不存在。' });
     } catch (error) {
       if (res.headersSent || res.destroyed) return;
+      if (error.extra?.retryAfter) res.setHeader('Retry-After', String(error.extra.retryAfter));
       respond(res, error.status ?? 500, { ...error.extra, message: error.status ? error.message : '服务暂时无法处理请求。' });
       if (!error.status) console.error(error);
     }
@@ -331,7 +334,7 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
 async function startServer({
   database, host = '127.0.0.1', port = 0, packageRate = 0,
   launcherUpdateDir = join(__dirname, 'launcher-update'), publicUrl,
-  dataDir = join(__dirname, '..', '.data'), tls, minLauncherVersion = null,
+  dataDir = join(__dirname, '..', '.data'), tls, minLauncherVersion = null, clock = () => Date.now(),
 } = {}) {
   const dev = createDevStore({ dataDir });
   const launcherUpdates = createLauncherUpdates({ dir: launcherUpdateDir, publicUrl });
@@ -339,7 +342,7 @@ async function startServer({
   // 登录票据的签名私钥保存在数据目录（内存数据库的测试使用临时密钥）。
   const tickets = createTickets({ file: database === ':memory:' ? undefined : join(dataDir, 'ticket-key.pem') });
   const { lobby, close } = openLobby(database, { catalog: dev.catalogEntries, tickets, liveRooms: live.list });
-  const saves = createCloudSaves({ dataDir, known: dev.has, canSave: (id) => Boolean(dev.savesOf(id)) });
+  const saves = createCloudSaves({ dataDir, now: clock, known: dev.has, canSave: (id) => Boolean(dev.savesOf(id)) });
   const handler = handleRequests(lobby, { packageRate, launcherUpdates, dev, live, saves, minLauncherVersion });
   // HTTPS 同时提供 HTTP/2（启动器并行下载时复用一条连接）与 HTTP/1.1（发布工具、旧客户端）。
   // 流量窗口调大到 8 MB：默认 64 KB 在远距离连接上会把上传速度限制在每个往返 64 KB。
