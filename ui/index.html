@@ -2,39 +2,52 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>电警喵启动器</title>
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" data-skin="aero" href="./aero.css">
+  <link rel="stylesheet" data-skin="y2k" href="./y2k.css">
+  <link rel="stylesheet" data-skin="classic" href="./styles.css">
+  <link rel="stylesheet" href="./skins.css">
   <script defer src="./icons.js"></script>
   <script defer src="./bridge.js"></script>
   <script defer src="./app.js"></script>
 </head>
 <body>
-  <div class="backdrop" id="backdrop" aria-hidden="true"></div>
-
-  <aside class="sidebar" aria-label="游戏" data-tauri-drag-region>
-    <button type="button" class="side-logo" data-action="home" title="电警喵启动器">
+  <div class="backdrop" id="backdrop" aria-hidden="true" data-tauri-drag-region></div>
+  <div class="sea-air" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <header class="titlebar" data-tauri-drag-region>
+    <button class="brand" data-action="home">
+      <img src="./assets/emblem.svg" alt="">电警喵启动器
+    </button>
+    <nav class="quick-links" id="quick-links" aria-label="快捷入口"></nav>
+    <div class="tools" data-tauri-drag-region>
+      <button class="title-update" data-action="launcher-update" id="update-badge" title="启动器有新版本" hidden></button>
+      <button class="account" data-action="account" id="profile"></button>
+      <button class="title-button" data-action="wallpaper" id="wallpaper"></button>
+      <button class="title-button" data-action="settings" title="设置" aria-label="设置" id="settings-button"></button>
+      <div class="caption">
+        <button class="title-button" data-action="minimize" title="最小化" aria-label="最小化" id="minimize-button"></button>
+        <button class="title-button" data-action="close-window" title="关闭" aria-label="关闭" id="close-button"></button>
+      </div>
+    </div>
+  </header>
+  <aside class="sidebar glass" aria-label="游戏" data-tauri-drag-region>
+    <button class="side-logo" data-action="home" title="电警喵启动器">
       <img src="./assets/icon.png" alt="电警喵启动器" width="34" height="34">
     </button>
     <div class="side-bottom" data-tauri-drag-region>
+      <button class="skip y2k-only" data-action="previous-game" title="上一个游戏（←）" aria-label="上一个游戏"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6h3v12H4zm15 0L8 12l11 6z"/></svg></button>
       <div class="side-games" id="side-games"></div>
+      <button class="skip y2k-only" data-action="next-game" title="下一个游戏（→）" aria-label="下一个游戏"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 6h-3v12h3zM5 6l11 6-11 6z"/></svg></button>
       <span class="side-divider"></span>
-      <button type="button" class="side-picker" data-action="picker" id="picker-button" title="全部游戏" aria-label="全部游戏"></button>
+      <button class="side-picker" data-action="picker" id="picker-button" title="全部游戏" aria-label="全部游戏"></button>
     </div>
   </aside>
-
-  <header class="titlebar" data-tauri-drag-region>
-    <button type="button" class="title-update" data-action="launcher-update" id="update-badge" title="启动器有新版本" hidden></button>
-    <button type="button" class="title-button" data-action="settings" title="设置" aria-label="设置" id="settings-button"></button>
-    <button type="button" class="title-button" data-action="minimize" title="最小化" aria-label="最小化" id="minimize-button"></button>
-    <button type="button" class="title-button" data-action="close-window" title="关闭" aria-label="关闭" id="close-button"></button>
-  </header>
-
   <main class="stage" id="stage">
     <div class="logotype" id="logotype"></div>
     <section class="home" id="home"></section>
-    <section class="picker" id="picker" hidden></section>
-    <nav class="quick-links" id="quick-links" aria-label="快捷入口"></nav>
+    <section class="picker glass" id="picker" hidden></section>
+    <div id="game-state"></div>
     <div class="action-area" id="action-area"></div>
   </main>
 

@@ -1,0 +1,19 @@
+{
+  "name": "djm-studio",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "build": "node build.mjs",
+    "export": "node export.mjs"
+  },
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "dependencies": {
+    "esbuild": "0.25.10",
+    "three": "0.180.0"
+  },
+  "private": true,
+  "devDependencies": {
+    "playwright-core": "1.56.1"
+  }
+}

@@ -5,6 +5,9 @@
   const svg = (body, extra = '') => `<svg viewBox="0 0 24 24" aria-hidden="true" ${extra}>${body}</svg>`;
   const stroke = (body) => svg(body, 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"');
   window.Icons = {
+    palette: stroke('<path d="M12 3a9 9 0 1 0 0 18c3 0 1-3 1-4.5s1-2 2.5-2H18c5 0 4-11.5-6-11.5Z"/><path stroke-width="2.7" d="M7 12h.1M9 8h.1M14 7h.1M17 10h.1"/>'),
+    info: stroke('<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/>'),
+    picture: stroke('<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-4 3 2 4-5 5 6"/>'),
     gear: stroke('<circle cx="12" cy="12" r="3"/><path d="M10.26 5.01L10.5 2.52L13.5 2.52L13.74 5.01A7.2 7.2 0 0 1 15.71 5.83L17.64 4.23L19.77 6.36L18.17 8.29A7.2 7.2 0 0 1 18.99 10.26L21.48 10.5L21.48 13.5L18.99 13.74A7.2 7.2 0 0 1 18.17 15.71L19.77 17.64L17.64 19.77L15.71 18.17A7.2 7.2 0 0 1 13.74 18.99L13.5 21.48L10.5 21.48L10.26 18.99A7.2 7.2 0 0 1 8.29 18.17L6.36 19.77L4.23 17.64L5.83 15.71A7.2 7.2 0 0 1 5.01 13.74L2.52 13.5L2.52 10.5L5.01 10.26A7.2 7.2 0 0 1 5.83 8.29L4.23 6.36L6.36 4.23L8.29 5.83A7.2 7.2 0 0 1 10.26 5.01Z"/>'),
     minimize: stroke('<path d="M5 12h14"/>'),
     close: stroke('<path d="M6 6l12 12M18 6L6 18"/>'),

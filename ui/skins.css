@@ -1,0 +1,86 @@
+/* 共用的皮肤设置和图片查看器。 */
+body:not([data-skin=y2k]) .y2k-only { display: none; }
+body:not([data-skin]) { visibility: hidden; }
+body[data-skin="aero"] :is(.side-logo, .side-divider) { display: none; }
+body[data-skin="aero"] .side-bottom { display: contents; }
+body[data-skin="classic"] :is(.sea-air, .brand, .account, #wallpaper, #game-state, .details) { display: none; }
+body[data-skin="classic"] :is(.tools, .caption, .launch-shell) { display: contents; }
+.nav-item[data-settings-tab] svg { width: 19px; height: 19px; flex: none; }
+.modal:has([data-settings-tab]) { width: 850px; height: 540px; grid-template-columns: 225px minmax(0, 1fr); }
+
+.skin-list {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px; margin: 24px 2px 22px;
+}
+.skin-card {
+  min-width: 0; text-align: left; background: var(--card);
+  border-radius: 14px; box-shadow: 0 0 0 1px var(--line);
+  transition: transform .18s, box-shadow .18s;
+}
+.skin-card:hover { transform: translateY(-3px); box-shadow: 0 3px 12px #00294b24, 0 0 0 1px var(--accent); }
+.skin-card[aria-pressed=true] { box-shadow: 0 0 0 2px var(--accent); }
+.skin-card:focus-visible { outline-offset: 5px; }
+.skin-caption { display: grid; grid-template-columns: 1fr auto; row-gap: 5px; padding: 12px; align-items: center; }
+.skin-caption strong { font: 700 17px/1.2 "Segoe UI","Microsoft YaHei",sans-serif; }
+.skin-caption small { font-size: 12px; color: var(--text-2); }
+.skin-check {
+  grid-column: 2; grid-row: 1; width: 21px; height: 21px; padding: 2px; border-radius: 50%;
+  border: 1px solid var(--text-3); color: transparent;
+}
+.skin-card[aria-pressed=true] .skin-check { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
+.skin-check svg { stroke-width: 3; }
+.skin-caption small { grid-column: 1 / -1; }
+.skin-footer { display: flex; justify-content: flex-end; margin-top: 20px; }
+
+/* 缩略图跟随当前游戏，不使用写死的游戏截图。 */
+.skin-preview {
+  display: block; position: relative; aspect-ratio: 16 / 9; overflow: hidden;
+  border-radius: 14px 14px 0 0; background: #112638; container-type: inline-size;
+}
+.skin-preview img { width: 100%; height: 100%; object-fit: cover; }
+.skin-preview span { position: absolute; display: block; }
+.skin-preview::before { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, #030919bf, transparent); }
+.mini-bar { right: 4%; top: 5%; width: 11%; height: 4%; background: radial-gradient(circle, white 42%, transparent 49%) 0 0 / 33.33% 100%; }
+.mini-rail { left: 0; top: 0; width: 7%; height: 100%; background: #101420b3; }
+.mini-rail::after {
+  content: ""; position: absolute; left: 20%; bottom: 7%; width: 60%; height: 57%;
+  background: repeating-linear-gradient(#e1f5ffb5 0 21%, transparent 21% 26%); border-radius: 2px;
+}
+.mini-name { left: 12%; top: 20%; width: 54%; color: white; text-shadow: 0 1px 4px #001935; font: 900 5cqw "Microsoft YaHei",sans-serif; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mini-news { left: 12%; bottom: 8%; width: 32%; height: 43%; border-radius: 4px; background: #0a1420bc; }
+.mini-news::before { content: ""; position: absolute; inset: 7% 5% 44%; background: linear-gradient(135deg,#366b94,#14233c); border-radius: 2px; }
+.mini-news::after { content: ""; position: absolute; inset: 67% 10% 10%; background: repeating-linear-gradient(currentColor 0 14%, transparent 14% 43%); color: #ffffffaa; }
+.mini-play { right: 5%; bottom: 8%; width: 20%; height: 10%; border-radius: 20px; background: #ffcf3f; }
+.mini-play::after { content: ""; position: absolute; top: 31%; left: 17%; height: 38%; aspect-ratio: 1; background: #19202d; clip-path: polygon(0 0,100% 50%,0 100%); }
+[data-skin-choice=aero] .skin-preview::before { display: none; }
+[data-skin-choice=aero] .mini-name { transform: skew(-6deg); }
+[data-skin-choice=aero] .mini-bar { inset: 0 0 auto; width: 100%; height: 9%; background: linear-gradient(#ecffff,#6ac5fa 55%,#b7efff); border-bottom: 1px solid white; }
+[data-skin-choice=aero] .mini-rail { left: 2%; top: 25%; height: 63%; border-radius: 12px; background: #ffffffbd; }
+[data-skin-choice=aero] .mini-rail::after { height: 85%; background: repeating-linear-gradient(#247bc1 0 10%,#00bafa 17%, transparent 18% 21%); }
+[data-skin-choice=aero] .mini-news { background: #e4faffea; border: 1px solid white; }
+[data-skin-choice=aero] .mini-news::after { color: #3374a3; }
+[data-skin-choice=aero] .mini-play { width: 24%; height: 13%; background: linear-gradient(#e9ff9f,#8cdc21 48%,#3ea500 53%,#b6ee10); border: 2px solid white; box-shadow: 0 1px 4px #025882; }
+[data-skin-choice=aero] .mini-play::after { background: white; }
+[data-skin-choice=y2k] .skin-preview::before { display: none; }
+[data-skin-choice=y2k] .mini-bar { inset: 0 0 auto; width: 100%; height: 8%; background: linear-gradient(white,#aaa8c6,white); }
+[data-skin-choice=y2k] .mini-name { left: 5%; transform: rotate(-5deg) skew(-10deg); color: #21203c; text-shadow: 0 1px white,1px 2px #ff1792; }
+[data-skin-choice=y2k] .mini-rail { inset: auto 2% 3%; width: auto; height: 14%; border-radius: 10px; background: linear-gradient(#fff,#9493ae,#eee); }
+[data-skin-choice=y2k] .mini-rail::after { inset: 20% 32% 20% 5%; width: auto; height: auto; background: repeating-linear-gradient(90deg,#392842 0 8%,transparent 8% 11%); }
+[data-skin-choice=y2k] .mini-news { left: 5%; bottom: 21%; background: #fff6fc; border: 1px solid #817b9b; }
+[data-skin-choice=y2k] .mini-news::after { color: #683358; }
+[data-skin-choice=y2k] .mini-play { bottom: 5%; background: linear-gradient(#fface1,#ec0081,#ff76d8); }
+[data-skin-choice=y2k] .mini-play::after { background: white; }
+
+.zoom-banner { position: absolute; inset: 0; cursor: zoom-in; }
+.zoom-banner:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+.game-story { white-space: pre-line; line-height: 1.65; margin-bottom: 20px; overflow-wrap: anywhere; }
+.modal:has(.gallery) { width: 904px; }
+.modal.compact .gallery { padding: 16px; scrollbar-gutter: auto; }
+.gallery .modal-title { margin: 0 24px 14px 6px; }
+.gallery img { width: 100%; object-fit: contain; height: 480px; background: #0a293f; border-radius: 13px; }
+.gallery-foot { display: flex; align-items: center; gap: 12px; margin: 12px 5px 0; white-space: nowrap; }
+.gallery-foot p { margin-right: auto; white-space: normal; overflow-wrap: anywhere; }
+.gallery-foot .btn { width: 34px; padding: 0; flex: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}

@@ -1,11 +1,11 @@
 {
-  "version": "1.0.10",
-  "notes": "下载更稳更快：同时使用多条连接；可以直接使用已有的游戏文件：游戏页「已有游戏文件？选择文件夹」；支持开发者自己的下载源",
-  "pub_date": "2026-12-08T14:05:39Z",
+  "version": "1.0.11",
+  "notes": "新增 aero 和 y2k 两款皮肤，可在「设置 → 皮肤」随时切换或恢复原版。两款皮肤都有实时 3D 电警喵，也可以单独选择游戏原画。切换游戏时原画平滑过渡，未填写的游戏资料使用统一占位。",
+  "pub_date": "2026-12-12T17:54:21Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "DJMLauncher_1.0.10_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlRvZDZjTWNreWtnalFzUDdXbnQyeGxSdE15cVR6UElkcVUrUjlVOEE2VUtHTU5JVnk5QzIwNVFPZUhLQzdvZnhsOVdjU09HZ0JCN1FGNWRhV1RiR0FJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzM4NzI5CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjEwCmNTNHBzMGR3bkpyMjkxMXJ2N1pWczgwaTlPdndzcThPTkx6UHF3amNFNXpRTm1XS2ovWFJONWc3ZXI1V0EyZzk2cVA5TG9rUkRKMUw4MWJiaGUyNUJ3PT0K"
+      "url": "DJMLauncher_1.0.11_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlhNdW43b0IyUlhQWGNLcGdGakdLOTlic3dnT005SFJiWkhleWYwbkx2dkxraFVvWUtCV1JtN00wWE1MaXovZzhDbjBIbUJBNGlqdUFNT1hBclhsQUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDk4MDYxCWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjExCmJtNEQ4Ry9LK2xoWTNzaVZGbU85SzNYQkJnN0xUa2cyRGVKbDRMY1JqR1BDWERzN0VhTWlvNlRZRksvSDcrU2Vmd2JoRnJPWW1JTnYvcjVmRlZoZURBPT0K"
     }
   }
 }

@@ -29,7 +29,7 @@ const state = {
   selected: null,
   view: 'home',
   banner: 0,
-  autoplay: true,
+  autoplay: !matchMedia('(prefers-reduced-motion: reduce)').matches,
   newsTab: '活动',
   me: null,
   modal: null, // { type, ...options }
@@ -56,6 +56,8 @@ const asset = (path) => esc(/^[a-z][a-z0-9+.-]*:/.test(path) ? path : `./assets/
 const art = (g) => asset(g.artwork);
 const thumb = (g) => asset(g.thumb ?? g.artwork);
 const bannerArt = (g, b) => (b.image ? asset(b.image) : art(g));
+// 占位只用于展示。不得给开发者的目录条目补写文案或用其他字段冒充空字段。
+const descriptionHtml = (g) => g.description?.trim() ? esc(g.description) : '暂无游戏介绍';
 // 只显示有内容的资讯分类。
 const newsTabs = (g) => NEWS_TABS.filter((tab) => g.news?.[tab]?.length);
 const number = new Intl.NumberFormat('zh-CN');
@@ -103,38 +105,168 @@ async function copy(text) {
   }
 }
 
-// ---------- 背景 ----------
-function renderBackdrop() {
-  const g = game();
-  if (!g) return;
-  const current = el.backdrop.lastElementChild;
-  if (current?.dataset.game === g.id) return;
-  const img = new Image();
-  img.alt = '';
-  img.dataset.game = g.id;
-  img.decoding = 'async';
-  img.src = art(g);
-  el.backdrop.append(img);
-  const show = () => requestAnimationFrame(() => img.classList.add('shown'));
-  if (img.complete) show(); else img.addEventListener('load', show, { once: true });
-  setTimeout(() => {
-    for (const old of [...el.backdrop.children]) if (old !== el.backdrop.lastElementChild) old.remove();
-  }, 700);
-  document.documentElement.style.setProperty('--game-accent', g.color);
+// ---------- 皮肤 ----------
+const skins = [
+  { id: 'classic', name: '原版', description: '深色界面 · 游戏原画' },
+  { id: 'aero', name: 'aero', description: '透明玻璃 · 晴空海岸', cover: 'aero.webp' },
+  { id: 'y2k', name: 'y2k', description: '镭射唱片 · 千禧涩谷', cover: 'y2k.webp' },
+];
+const isClassic = () => document.body.dataset.skin === 'classic';
+const isY2K = () => document.body.dataset.skin === 'y2k';
+const artworkKey = () => isY2K() ? 'y2kArtwork' : 'aeroArtwork';
+const trackNumber = () => String(state.catalog.indexOf(game()) + 1).padStart(2, '0');
+
+function applySkin() {
+  const skin = skins.find(item => item.id === state.settings.skin) ?? skins[0];
+  document.body.dataset.skin = skin.id;
+  for (const link of document.querySelectorAll('link[data-skin]')) {
+    link.disabled = link.dataset.skin !== skin.id;
+  }
+  // 各皮肤共用同一套事件、游戏状态和下载任务。
+  const host = !isClassic() ? $('.titlebar') : $('.stage');
+  host.insertBefore(el.quick, !isClassic() ? $('.tools') : el.action);
+  el.backdrop.removeAttribute('data-src');
+  renderAll();
 }
 
-// ---------- 侧栏 ----------
+function skinSettings() {
+  const g = game();
+  return `
+    <p class="modal-sub">选择皮肤后立即生效，下次启动时沿用。</p>
+    <div class="skin-list" role="group" aria-label="选择皮肤">
+      ${skins.map(({ id, name, description, cover }) => `
+        <button class="skin-card" data-skin-choice="${id}" aria-pressed="${id === document.body.dataset.skin}">
+          <span class="skin-preview" aria-hidden="true">
+            <img src="${cover ? asset(cover) : g ? art(g) : './assets/icon.png'}" alt="">
+            <span class="mini-bar"></span><span class="mini-rail"></span>
+            <span class="mini-name">${esc(g?.name || '电警喵启动器')}</span>
+            <span class="mini-news"></span><span class="mini-play"></span>
+          </span>
+          <span class="skin-caption"><strong>${name}</strong><small>${description}</small>
+            <span class="skin-check">${I.check}</span>
+          </span>
+        </button>`).join('')}
+    </div>
+    ${!isClassic() ? `<div class="group"><div class="row"><span>主页背景</span>
+      <div class="chips">${['专属背景', '游戏原画'].map((label, i) => {
+        const selected = Boolean(state.settings[artworkKey()]) === Boolean(i);
+        return `<button class="chip ${selected ? 'active' : ''}" aria-pressed="${selected}" data-background="${i}">${label}</button>`;
+      }).join('')}</div>
+    </div>${toggle('liveScene', '实时 3D 场景', '', '仅用于专属背景。关闭后使用同一场景的静态画面。')}</div>` : ''}
+    <div class="skin-footer"><button class="btn primary" data-action="show-home">查看主页 ${I.chevron}</button></div>`;
+}
+
+let savingSkin = false;
+async function saveAppearance(patch) {
+  if (savingSkin) return;
+  savingSkin = true;
+  try {
+    const saved = await attempt(() => api.updateSettings(patch));
+    if (!saved) return;
+    state.settings = saved;
+    if (patch.skin) applySkin();
+    else renderBackdrop();
+    if (state.modal?.type === 'settings' && state.modal.tab === '皮肤') {
+      renderModal();
+      $(patch.skin ? '.skin-card[aria-pressed=true]' : '[data-background][aria-pressed=true]', el.modal)?.focus();
+    }
+  } finally {
+    savingSkin = false;
+  }
+}
+
+// ---------- 背景 ----------
+
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let studioScript;
+function syncStudio() {
+  if (!state.ready) return;
+  const active = !isClassic() && !document.body.classList.contains('art-mode') &&
+    state.settings.liveScene !== false && !reducedMotion.matches;
+  const skin = active ? document.body.dataset.skin : null;
+  const paused = document.hidden || state.running.size > 0 || !!state.modal || state.view !== 'home';
+  if (window.djmStudio) {
+    window.djmStudio.show(skin, paused);
+  } else if (skin && !paused && !studioScript) {
+    studioScript = document.createElement('script');
+    studioScript.src = './studio.js';
+    studioScript.onload = syncStudio;
+    document.head.append(studioScript);
+  }
+}
+reducedMotion.addEventListener('change', syncStudio);
+document.addEventListener('visibilitychange', syncStudio);
+new MutationObserver(syncStudio).observe(el.modalLayer, { attributes: true, attributeFilter: ['hidden'] });
+
+let backdropRequest = 0;
+async function renderBackdrop() {
+  const g = game();
+  const useArtwork = Boolean(state.settings[artworkKey()]);
+  const toggle = $('#wallpaper');
+  toggle.innerHTML = I.picture;
+  toggle.title = useArtwork ? `显示 ${document.body.dataset.skin} 专属背景` : '显示游戏原画';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-pressed', String(useArtwork));
+  document.documentElement.style.setProperty('--game-accent', g?.color || 'var(--accent)');
+  const src = g && (isClassic() || useArtwork) ? art(g) : '';
+  if (el.backdrop.dataset.src === src) return;
+  el.backdrop.dataset.src = src;
+  const request = ++backdropRequest;
+  document.body.classList.toggle('art-mode', !!src && !isClassic());
+  syncStudio();
+  if (!src) {
+    el.backdrop.replaceChildren();
+    return;
+  }
+
+  // 保留当前画面直到新图解码完成。即使连续选择 A → B → A，也只接受最后一次请求。
+  const img = new Image();
+  img.alt = '';
+  img.src = src;
+  try {
+    await img.decode();
+  } catch {
+    if (request !== backdropRequest) return;
+    el.backdrop.removeAttribute('data-src');
+    if (!el.backdrop.firstElementChild) document.body.classList.remove('art-mode');
+    syncStudio();
+    toast('游戏原画暂不可用');
+    return;
+  }
+  if (request !== backdropRequest) return;
+
+  const previous = [...el.backdrop.children];
+  if (isClassic()) {
+    el.backdrop.append(img);
+    requestAnimationFrame(() => img.classList.add('shown'));
+    setTimeout(() => previous.forEach(old => old.remove()), 700);
+    return;
+  }
+
+  // 旧图保持不透明，只在上层淡入新图，避免两层同时半透明时露出底色。
+  img.classList.add('shown');
+  el.backdrop.append(img);
+  if (previous.length && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const fade = img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 450, easing: 'ease-in-out' });
+    await fade.finished.catch(() => {});
+  }
+  previous.forEach(old => old.remove());
+}
+
+// ---------- 游戏栏 ----------
 function renderSidebar() {
-  const shown = state.catalog.filter((g) => g.id === state.selected || state.games[g.id]?.installedVersion ||
+  const shown = state.catalog.filter((g) => isY2K() || g.id === state.selected || state.games[g.id]?.installedVersion ||
     ['downloading', 'paused', 'verifying'].includes(state.games[g.id]?.state));
   el.sideGames.innerHTML = shown.map((g) => {
     const s = state.games[g.id] ?? {};
-    const badge = ['downloading', 'verifying'].includes(s.state) ? I.download : s.state === 'update' ? I.refresh : '';
-    return `<button type="button" class="side-game ${g.id === state.selected && state.view === 'home' ? 'active' : ''}"
+    const badge = ['downloading', 'verifying'].includes(s.state) ? I.download : s.state === 'paused' ? I.pause : s.state === 'update' ? I.refresh : '';
+    const active = g.id === state.selected && (isY2K() || state.view === 'home');
+    return `<button class="side-game ${active ? 'active' : ''}" aria-pressed="${active}"
       data-select="${g.id}" title="${esc(g.name)}" aria-label="${esc(g.name)}">
       <img src="${thumb(g)}" alt="">${badge ? `<span class="side-badge">${badge}</span>` : ''}</button>`;
   }).join('');
-  el.pickerButton.innerHTML = I.grid;
+  $('.active', el.sideGames)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  el.pickerButton.innerHTML = I.grid + (!isClassic() ? '全部游戏' : '');
   el.pickerButton.classList.toggle('active', state.view === 'picker');
   el.pickerButton.setAttribute('aria-pressed', String(state.view === 'picker'));
 }
@@ -142,44 +274,92 @@ function renderSidebar() {
 function renderLogotype() {
   const g = game();
   if (!g) { el.logotype.innerHTML = ''; return; }
-  el.logotype.innerHTML = `<strong>${esc(g.name)}</strong><span><i></i>${esc(g.nameEn)}</span>`;
+  if (isClassic()) {
+    el.logotype.innerHTML = `<strong>${esc(g.name)}</strong>${g.nameEn ? `<span><i></i>${esc(g.nameEn)}</span>` : ''}`;
+    return;
+  }
+  const tagline = g.slogan.filter(Boolean).join('，');
+  if (isY2K()) {
+    el.logotype.innerHTML = `
+      <div class="kicker"><b>TRACK ${trackNumber()}</b>${g.nameEn?.trim() ? `<span>${esc(g.nameEn)}</span>` : ''}</div>
+      <h1 title="${esc(g.name)}"><span data-title="${esc(g.name)}">${esc(g.name)}</span></h1>
+      ${tagline ? `<p title="${esc(tagline)}">${esc(tagline)}</p>` : ''}`;
+    const title = $('h1 span', el.logotype);
+    if (title.offsetWidth > 740) title.classList.add('long-title');
+    if (title.offsetWidth > 485) title.style.transform = `scaleX(${485 / title.offsetWidth})`;
+    return;
+  }
+  el.logotype.innerHTML = `
+    <div class="kicker">${g.genre ? `<b>${esc(g.genre)}</b>` : ''}<span>${esc(g.nameEn)}</span></div>
+    <h1 title="${esc(g.name)}">${esc(g.name)}</h1>
+    ${tagline ? `<p title="${esc(tagline)}">${esc(tagline)}</p>` : ''}`;
+  const title = $('h1', el.logotype);
+  if (title.scrollWidth > title.clientWidth) {
+    title.style.fontSize = Math.max(27, Math.floor(53 * title.clientWidth / title.scrollWidth)) + 'px';
+  }
+}
+
+function renderVersion() {
+  const g = game();
+  if (!g) { $('#game-state').replaceChildren(); return; }
+  const s = state.games[g.id] ?? {};
+  const online = state.lobby.status.get(g.id)?.online;
+  const version = String(s.installedVersion || s.latestVersion || '').replace(/^v/i, '');
+  const status = [
+    version ? `${s.installedVersion ? '已安装' : '最新版本'} v${esc(version)}` : '',
+    online ? `${number.format(online)} 人正在玩` : '',
+  ].filter(Boolean).join('　·　');
+  const lcdStatus = online
+    ? [version && `v${esc(version)}`, `${number.format(online)} 人在玩`].filter(Boolean).join(' · ')
+    : status || '—';
+  $('#game-state').innerHTML = isY2K() ? `
+    <span class="lcd-track">TRK<strong>${trackNumber()}</strong></span>
+    <div class="lcd-text" title="${status}"><strong>${esc(g.name)}</strong><span>${lcdStatus}</span></div>
+    <span class="spectrum" aria-hidden="true">${'<i></i>'.repeat(10)}</span>` : status;
 }
 
 // ---------- 首页 ----------
 function renderHome(animate = false) {
   const g = game();
   if (!g) {
-    // 目录还没有取到（第一次启动且离线），或服务端还没有游戏。
-    el.home.innerHTML = '<p class="empty">暂时没有游戏。正在获取游戏列表，请检查网络连接。</p>';
+    el.home.innerHTML = '<p class="empty glass">暂时没有游戏。正在获取游戏列表，请检查网络连接。</p>';
+    scheduleBanner();
     return;
   }
   const tabs = newsTabs(g);
   const tab = tabs.includes(state.newsTab) ? state.newsTab : tabs[0];
   const items = (tab && g.news[tab]) ?? [];
-  state.banner %= g.banners.length;
+  const slides = g.banners.length ? g.banners : [{ title: '', caption: '' }];
+  state.banner %= slides.length;
+  const autoplay = slides.length > 1 ? `<button class="${!isClassic() ? 'auto' : 'round-button'}" data-action="autoplay" title="${state.autoplay ? '暂停轮播' : '继续轮播'}" aria-label="${state.autoplay ? '暂停轮播' : '继续轮播'}">${state.autoplay ? I.pause : I.play}</button>` : '';
   el.home.innerHTML = `
-    <h1 class="slogan"><em>${esc(g.slogan[0])}</em><span class="comma">，</span>${esc(g.slogan[1])}</h1>
-    <div class="hot-row">
-      <button type="button" class="pill-button" data-action="highlights">版本热点</button>
-      <button type="button" class="round-button" data-action="autoplay" aria-label="${state.autoplay ? '暂停轮播' : '继续轮播'}" title="${state.autoplay ? '暂停轮播' : '继续轮播'}">${state.autoplay ? I.pause : I.play}</button>
-    </div>
-    <section class="news" aria-label="活动与公告">
+    ${!isClassic() ? '' : `<h1 class="slogan"><em>${esc(g.slogan[0])}</em>${g.slogan[1] ? `<span class="comma">，</span>${esc(g.slogan[1])}` : ''}</h1>
+      <div class="hot-row"><button class="pill-button" data-action="highlights">版本热点</button>${autoplay}</div>`}
+    ${isY2K() ? `<button class="disc-control" data-action="next-game" aria-label="下一张唱片" title="点击换下一张，滚轮切换游戏">
+      <span class="disc" aria-hidden="true"><i></i></span>
+    </button>` : ''}
+    <section class="news glass" aria-label="游戏动态">
+      ${isY2K() ? '<div class="news-head" aria-hidden="true"><i></i>DJM<span>★</span>NEWS<b></b></div>' : ''}
       <div class="banner" aria-roledescription="轮播">
         <div class="banner-track" style="transform:translateX(-${state.banner * 100}%)">
-          ${g.banners.map((b, i) => `
+          ${slides.map((b, i) => `
             <div class="banner-slide" aria-hidden="${i !== state.banner}">
-              <img src="${bannerArt(g, b)}" class="${b.image ? 'own' : ''}" alt="" style="object-position:${esc(b.focus ?? '50% 50%')}">
-              <div class="banner-copy"><small>${esc(g.name)}</small><strong>${esc(b.title)}</strong><span>${esc(b.caption)}</span></div>
+              <img class="${b.image ? 'own' : ''}" src="${bannerArt(g, b)}" alt="" style="object-position:${esc(b.focus ?? '50% 50%')}">
+              ${b.title ? `<div class="banner-copy">${!isClassic() ? '' : `<small>${esc(g.name)}</small>`}<strong>${esc(b.title)}</strong><span title="${esc(b.caption)}">${esc(b.caption)}</span></div>` : ''}
             </div>`).join('')}
         </div>
-        ${g.banners.length > 1 ? `<div class="banner-dots">${g.banners.map((_, i) => `<button type="button" class="${i === state.banner ? 'active' : ''}" data-banner="${i}" aria-label="第 ${i + 1} 张"></button>`).join('')}</div>` : ''}
+        <button class="zoom-banner" data-action="gallery" title="查看大图" aria-label="查看大图"></button>
+        ${slides.length > 1 ? `
+          ${!isClassic() ? autoplay : ''}
+          <div class="banner-dots">${slides.map((_, i) => `<button class="${i === state.banner ? 'active' : ''}" data-banner="${i}" aria-label="第 ${i + 1} 张"></button>`).join('')}</div>` : ''}
       </div>
-      <div class="news-tabs" role="tablist">
-        ${tabs.map((name) => `<button type="button" role="tab" class="${name === tab ? 'active' : ''}" aria-selected="${name === tab}" data-news="${name}">${name}</button>`).join('')}
+      <div class="news-tabs">
+        ${tabs.length ? tabs.map((name) => `<button class="${name === tab ? 'active' : ''}" aria-pressed="${name === tab}" data-news="${name}">${name}</button>`).join('') : '<strong>游戏介绍</strong>'}
+        <button class="details" data-action="highlights">版本热点 ${I.chevron}</button>
       </div>
-      <ul class="news-list" role="tabpanel">
-        ${items.slice(0, 2).map((item) => `<li><button type="button" data-action="highlights"><span>${esc(item.title)}</span><time>${esc(item.date)}</time></button></li>`).join('')}
-      </ul>
+      ${items.length ? `<ul class="news-list">
+        ${items.slice(0, !isClassic() ? 3 : 2).map((item) => `<li><button data-action="highlights"><span>${esc(item.title)}</span><time>${esc(item.date)}</time></button></li>`).join('')}
+      </ul>` : `<button class="intro" data-action="highlights"><span>${descriptionHtml(g)}</span></button>`}
     </section>`;
   el.home.classList.toggle('entering', animate);
   scheduleBanner();
@@ -190,29 +370,46 @@ function scheduleBanner() {
   const g = game();
   if (!g || !state.autoplay || g.banners.length < 2 || state.view !== 'home') return;
   bannerTimer = setInterval(() => {
+    if (document.hidden || state.modal || el.home.matches(':hover, :focus-within')) return;
     state.banner = (state.banner + 1) % game().banners.length;
     const track = $('.banner-track', el.home);
     if (!track) return;
     track.style.transform = `translateX(-${state.banner * 100}%)`;
+    track.querySelectorAll('.banner-slide').forEach((slide, i) => slide.setAttribute('aria-hidden', String(i !== state.banner)));
     el.home.querySelectorAll('.banner-dots button').forEach((dot, i) => dot.classList.toggle('active', i === state.banner));
   }, 5000);
 }
 
 function renderQuickLinks() {
   const rooms = state.lobby.status.get(state.selected)?.rooms;
+  const name = state.me ? esc(state.me.nickname) : '登录 / 注册';
+  if (isClassic()) {
+    const links = [
+      ['lobby', I.users, '组队大厅'],
+      ['account', I.user, name],
+      ['folder', I.folder, '游戏目录'],
+      ['check-updates', I.refresh, '检查更新'],
+    ];
+    el.quick.innerHTML = links.map(([action, icon, label]) =>
+      `<button class="quick-link" data-action="${action}" aria-label="${label}">${icon}<span class="tip">${label}</span>${action === 'lobby' && rooms ? `<span class="dot">${rooms > 99 ? '99+' : rooms}</span>` : ''}</button>`).join('');
+    return;
+  }
   const links = [
-    ['lobby', I.users, '组队大厅', rooms ? `<span class="dot">${rooms > 99 ? '99+' : rooms}</span>` : ''],
-    ['account', I.user, state.me ? esc(state.me.nickname) : '登录 / 注册', ''],
-    ['folder', I.folder, '游戏目录', ''],
-    ['check-updates', I.refresh, '检查更新', ''],
+    ['home', 'pad', '游戏主页'],
+    ['lobby', 'people', '组队大厅'],
+    ['settings-saves', 'cloud', '云存档'],
   ];
-  el.quick.innerHTML = links.map(([action, icon, label, extra]) =>
-    `<button type="button" class="quick-link" data-action="${action}" aria-label="${label}">${icon}<span class="tip">${label}</span>${extra}</button>`).join('');
+  el.quick.innerHTML = links.map(([action, icon, label]) =>
+    `<button class="quick-link ${action === 'home' && state.view === 'home' ? 'current' : ''}" data-action="${action}">
+      ${isY2K() ? ({ pad: I.play, people: I.users, cloud: I.cloud })[icon] : `<img src="./assets/${icon}.svg" alt="">`}${label}${action === 'lobby' && rooms ? `<span class="dot">${rooms > 99 ? '99+' : rooms}</span>` : ''}</button>`).join('');
+  $('#profile').innerHTML = `<img src="./assets/icon.png" alt=""><span>${name}</span>${I.chevron}`;
+  $('#profile').title = state.me ? state.me.nickname : '登录 / 注册';
 }
 
 // ---------- 开始游戏区域 ----------
 function renderAction() {
   const g = game();
+  renderVersion();
   if (!g) { el.action.innerHTML = ''; return; }
   const s = state.games[g.id] ?? { state: 'none' };
   const running = state.running.has(g.id);
@@ -252,43 +449,88 @@ function renderAction() {
   } else {
     button = `<button type="button" class="start-button" data-action="install"><span class="glyph">${I.download}</span>下载游戏</button>`;
   }
-  const online = state.lobby.status.get(g.id)?.online;
-  if (!note && online) note = `<p class="action-note"><span class="online-dot"></span>${number.format(online)} 人正在玩</p>`;
-  // 还没安装：可以直接用已有的游戏文件（别人发来的、装在其他位置的），只校验、补齐缺少的文件。
   if (!note && g.status === 'released' && !s.installedVersion && !['downloading', 'verifying', 'paused'].includes(s.state)) {
     note = `<p class="action-note"><button type="button" class="note-link" data-action="locate">已有游戏文件？选择文件夹</button></p>`;
   }
+  const online = state.lobby.status.get(g.id)?.online;
+  if (isClassic() && !note && online) note = `<p class="action-note"><span class="online-dot"></span>${number.format(online)} 人正在玩</p>`;
   if (s.error) note = `<p class="action-note error">${esc(s.error)}</p>`;
-  el.action.innerHTML = `${note}${panel}${button}${more}`;
+  el.action.innerHTML = `${note}${panel}<div class="launch-shell">${button}${more}</div>`;
 }
 
 // ---------- 游戏选择 ----------
 function renderPicker() {
   const g = game();
   if (!g) { el.picker.innerHTML = '<p class="empty">还没有上架的游戏</p>'; return; }
+  const previous = $('.picker-row', el.picker);
+  const scroll = previous?.scrollTop ?? 0;
+  if (isClassic()) {
+    el.picker.innerHTML = `
+      <p class="picker-desc">${descriptionHtml(g)}</p>
+      <div class="picker-row" aria-label="选择游戏">
+        ${state.catalog.map((item) => {
+          const s = state.games[item.id] ?? {};
+          const tag = item.status !== 'released' ? '<span class="tag">预约</span>'
+            : s.installedVersion ? '<span class="tag installed">已安装</span>' : '';
+          return `<button class="game-card ${item.id === g.id ? 'selected' : ''}" aria-pressed="${item.id === g.id}" data-pick="${item.id}">
+            <span class="cover">${tag}<img src="${thumb(item)}" alt=""><strong>${esc(item.name)}</strong></span>
+            <span>${esc(item.name)}</span></button>`;
+        }).join('')}
+      </div>`;
+    $('.picker-row', el.picker).scrollLeft = previous?.scrollLeft ?? 0;
+    $('.selected', el.picker)?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    return;
+  }
   el.picker.innerHTML = `
-    <p class="picker-desc">${esc(g.description)}</p>
-    <div class="picker-row" role="listbox" aria-label="选择游戏">
-      ${state.catalog.map((item) => {
-        const s = state.games[item.id] ?? {};
-        const tag = item.status !== 'released' ? '<span class="tag">预约</span>'
-          : s.installedVersion ? '<span class="tag installed">已安装</span>' : '';
-        return `<button type="button" class="game-card ${item.id === g.id ? 'selected' : ''}" role="option" aria-selected="${item.id === g.id}" data-pick="${item.id}">
-          <span class="cover">${tag}<img src="${thumb(item)}" alt=""><strong>${esc(item.name)}</strong></span>
-          <span>${esc(item.name)}</span></button>`;
-      }).join('')}
+    <div class="picker-library">
+      <h2>全部游戏 <small>${state.catalog.length}</small></h2>
+      <div class="picker-row" aria-label="选择游戏">
+        ${state.catalog.map((item, i) => {
+          const s = state.games[item.id] ?? {};
+          const tag = item.status !== 'released' ? '可预约' : s.state === 'update' ? '可更新' : s.installedVersion ? '已安装' : '';
+          return `<button class="game-card" aria-pressed="${item.id === g.id}" data-pick="${item.id}">
+            <span class="cover" data-track="${String(i + 1).padStart(2, '0')}"><img src="${art(item)}" alt="">${tag ? `<small>${tag}</small>` : ''}</span>
+            <span>${esc(item.name)}</span></button>`;
+        }).join('')}
+      </div>
+    </div>
+    <div class="picker-detail">
+      <button class="return" data-action="home">${I.arrowLeft} 返回主页</button>
+      <img src="${art(g)}" alt="">
+      <h2 title="${esc(g.name)}">${esc(g.name)}</h2>
+      <p>${esc(g.genre)} ${esc(g.nameEn)}</p>
+      <div class="picker-desc">${descriptionHtml(g)}</div>
     </div>`;
+  $('.picker-row', el.picker).scrollTop = scroll;
 }
 
 function setView(view) {
   state.view = view;
+  syncStudio();
   document.body.classList.toggle('picking', view === 'picker');
   el.picker.hidden = view !== 'picker';
+  el.home.hidden = view === 'picker';
+  renderQuickLinks();
   if (view === 'picker') renderPicker();
-  else renderHome(true);
+  else { renderLogotype(); renderHome(true); }
   renderSidebar();
-  scheduleBanner();
+  if (view === 'picker') scheduleBanner();
 }
+
+function changeTrack(step) {
+  const count = state.catalog.length;
+  if (count < 2) return;
+  const index = (state.catalog.indexOf(game()) + step + count) % count;
+  select(state.catalog[index].id);
+  if (state.view === 'picker') $('.game-card[aria-pressed=true]', el.picker)?.scrollIntoView({ block: 'nearest' });
+}
+
+let lastTrackWheel = -Infinity;
+el.home.addEventListener('wheel', event => {
+  if (!event.target.closest('.disc-control') || event.ctrlKey || !event.deltaY) return;
+  if (event.timeStamp - lastTrackWheel > 240) changeTrack(Math.sign(event.deltaY));
+  lastTrackWheel = event.timeStamp;
+}, { passive: true });
 
 function select(gameId, { view } = {}) {
   if (!game(gameId)) return;
@@ -299,11 +541,11 @@ function select(gameId, { view } = {}) {
     api.updateSettings({ selectedGame: gameId }).catch(() => {});
   }
   renderBackdrop();
+  renderAction();
+  if (view) { setView(view); return; }
   renderLogotype();
   renderQuickLinks();
-  renderAction();
-  if (view) setView(view);
-  else if (state.view === 'picker') { renderPicker(); renderSidebar(); }
+  if (state.view === 'picker') { renderPicker(); renderSidebar(); }
   else { renderHome(changed); renderSidebar(); }
 }
 
@@ -340,8 +582,9 @@ function openMenu(anchor) {
   el.menuLayer.hidden = false;
   const menu = $('.menu', el.menuLayer);
   const rect = anchor.getBoundingClientRect();
-  menu.style.right = `${window.innerWidth - rect.right}px`;
-  menu.style.bottom = `${window.innerHeight - rect.top + 10}px`;
+  const zoom = parseFloat(document.documentElement.style.zoom) || 1;
+  menu.style.right = `${(window.innerWidth - rect.right) / zoom}px`;
+  menu.style.bottom = `${(window.innerHeight - rect.top) / zoom + 12}px`;
   anchor.setAttribute('aria-expanded', 'true');
   menu.querySelector('button:not(:disabled)')?.focus();
 }
@@ -356,6 +599,7 @@ function closeMenu() {
 // ---------- 弹窗 ----------
 function openModal(modal) {
   state.modal = modal;
+  document.querySelectorAll('.titlebar,.sidebar,.stage').forEach(node => { node.inert = true; });
   renderModal();
   el.modalLayer.hidden = false;
   requestAnimationFrame(() => el.modal.querySelector('[autofocus], .modal-body input, .nav-item.active, button')?.focus());
@@ -364,6 +608,7 @@ function openModal(modal) {
 function closeModal() {
   const pending = state.modal?.resolve;
   state.modal = null;
+  document.querySelectorAll('.titlebar,.sidebar,.stage').forEach(node => { node.inert = false; });
   pending?.(null);
   el.modalLayer.hidden = true;
   el.modal.innerHTML = '';
@@ -374,7 +619,7 @@ function renderModal() {
   const m = state.modal;
   if (!m) return;
   const scroll = $('.modal-body', el.modal)?.scrollTop ?? 0;
-  const renderers = { settings: settingsModal, lobby: lobbyModal, account: accountModal, room: roomModal, highlights: highlightsModal, confirm: confirmModal, saves: savesModal };
+  const renderers = { settings: settingsModal, lobby: lobbyModal, account: accountModal, room: roomModal, highlights: highlightsModal, confirm: confirmModal, saves: savesModal, gallery: galleryModal };
   const { compact, wide, html } = renderers[m.type](m);
   el.modal.className = `modal${compact ? ' compact' : ''}${wide ? ' wide' : ''}`;
   el.modal.setAttribute('aria-labelledby', 'modal-title');
@@ -390,8 +635,8 @@ const toggle = (key, label, badge = '', hint = '') => `
     <label class="switch"><input type="checkbox" data-setting="${key}" ${state.settings[key] ? 'checked' : ''} aria-label="${label}"><span></span></label></div>`;
 
 function settingsModal(m) {
-  const tabs = ['通用', '下载', '云存档', '通知', '工具', '关于'];
-  const tab = tabs.includes(m.tab) ? m.tab : '通用';
+  const tabs = { 通用: I.gear, 皮肤: I.palette, 下载: I.download, 云存档: I.cloud, 通知: I.bell, 工具: I.shield, 关于: I.info };
+  const tab = Object.hasOwn(tabs, m.tab) ? m.tab : '通用';
   let body = '';
   if (tab === '通用') {
     body = `
@@ -407,6 +652,8 @@ function settingsModal(m) {
       </div></div>
       <p class="group-label">游戏更新</p>
       <div class="group">${toggle('silentUpdate', '有新版本时在后台自动更新游戏')}</div>`;
+  } else if (tab === '皮肤') {
+    body = skinSettings();
   } else if (tab === '下载') {
     body = `
       <p class="group-label">安装位置</p>
@@ -463,7 +710,7 @@ function settingsModal(m) {
   return {
     html: `
       <nav class="modal-nav" aria-label="设置分类"><h2 id="modal-title">设置</h2>
-        ${tabs.map((name) => `<button type="button" class="nav-item ${name === tab ? 'active' : ''}" data-settings-tab="${name}">${name}</button>`).join('')}</nav>
+        ${Object.entries(tabs).map(([name, icon]) => `<button type="button" class="nav-item ${name === tab ? 'active' : ''}" data-settings-tab="${name}">${icon}${name}</button>`).join('')}</nav>
       <div class="modal-body"><h3 class="modal-title">${tab}</h3>${body}</div>`,
   };
 }
@@ -707,6 +954,29 @@ function roomModal(m) {
   };
 }
 
+function galleryModal({ slides, index }) {
+  const slide = slides[index];
+  return {
+    compact: true,
+    html: `<div class="modal-body gallery">
+      <h3 class="modal-title" id="modal-title">${esc(slide.title)}</h3>
+      <img src="${slide.src}" alt="${esc(slide.title)}">
+      <div class="gallery-foot"><p>${esc(slide.caption)}</p>
+        ${slides.length > 1 ? `<button class="btn" data-action="previous" aria-label="上一张">${I.arrowLeft}</button>
+        ${index + 1} / ${slides.length}
+        <button class="btn" data-action="next" aria-label="下一张">${I.chevron}</button>` : ''}
+      </div>
+    </div>`,
+  };
+}
+
+function turnPage(step) {
+  const m = state.modal;
+  m.index = (m.index + step + m.slides.length) % m.slides.length;
+  renderModal();
+  $('.gallery [data-action="' + (step === 1 ? 'next' : 'previous') + '"]')?.focus();
+}
+
 function highlightsModal() {
   const g = game() ?? { name: '', id: '' };
   const s = state.games[g.id] ?? {};
@@ -714,6 +984,7 @@ function highlightsModal() {
     compact: true,
     html: `<div class="modal-body">
       <h3 class="modal-title" id="modal-title">${esc(g.name)} · 版本热点</h3>
+      <p class="game-story">${descriptionHtml(g)}</p>
       <div class="group" style="margin-bottom:18px">
         <div class="row"><span>最新版本</span><span>${g.status !== 'released' ? '未上线' : s.latestVersion ? esc(s.latestVersion) : '—'}</span></div>
         <div class="row"><span>本地版本</span><span>${s.installedVersion ? esc(s.installedVersion) : '未安装'}</span></div>
@@ -794,6 +1065,7 @@ async function launchGame(gameId, join = null) {
   if (!(await syncSavesBeforeLaunch(gameId))) return false;
   const ok = await attempt(() => api.game.launch(gameId, join));
   if (ok) state.running.add(gameId);
+  syncStudio();
   return ok;
 }
 
@@ -915,6 +1187,10 @@ async function installLauncherUpdate() {
 }
 
 const actions = {
+  wallpaper: () => saveAppearance({ [artworkKey()]: !state.settings[artworkKey()] }),
+  'previous-game': () => changeTrack(-1),
+  'next-game': () => changeTrack(1),
+  'show-home': () => { closeModal(); setView('home'); },
   home: () => setView('home'),
   picker: () => setView(state.view === 'picker' ? 'home' : 'picker'),
   settings: () => openModal({ type: 'settings', tab: '通用' }),
@@ -933,6 +1209,15 @@ const actions = {
   'close-window': () => api.window.close(),
   'close-modal': closeModal,
   highlights: () => openModal({ type: 'highlights' }),
+  gallery: () => {
+    const g = game();
+    if (!g) return;
+    const slides = g.banners.map(b => ({ title: b.title, caption: b.caption, src: bannerArt(g, b) }));
+    if (!slides.length) slides.push({ title: '游戏原画', caption: '', src: art(g) });
+    openModal({ type: 'gallery', slides, index: state.banner });
+  },
+  previous: () => turnPage(-1),
+  next: () => turnPage(1),
   autoplay: () => { state.autoplay = !state.autoplay; renderHome(); },
   lobby: () => {
     const filter = game()?.status === 'released' || state.lobby.rooms.get(state.selected)?.length ? state.selected : 'all';
@@ -982,6 +1267,15 @@ const actions = {
     if (done) toast(`「${game(gameId).name}」已卸载`);
   },
   launch: async (button) => {
+    if (isY2K() && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      $('.disc')?.animate([
+        { rotate: '0deg' }, { rotate: '720deg', filter: 'brightness(1.4)', offset: .6 },
+        { rotate: '900deg' },
+      ], { duration: 1100, easing: 'ease-in-out' });
+      $('.launch-shell').animate([
+        { boxShadow: '0 0 0 0 #fff' }, { boxShadow: '0 0 0 42px #ff198700' },
+      ], { duration: 520, easing: 'ease-out' });
+    }
     button.disabled = true;
     await launchGame(state.selected);
     renderAction();
@@ -1051,6 +1345,14 @@ document.addEventListener('click', async (event) => {
     renderHome();
     return;
   }
+  if (d.skinChoice) {
+    if (d.skinChoice !== document.body.dataset.skin) await saveAppearance({ skin: d.skinChoice });
+    return;
+  }
+  if (d.background !== undefined) {
+    await saveAppearance({ [artworkKey()]: d.background === '1' });
+    return;
+  }
   if (d.settingsTab) {
     state.modal.tab = d.settingsTab;
     renderModal();
@@ -1104,6 +1406,7 @@ el.modal.addEventListener('change', async (event) => {
     const settings = await attempt(() => api.updateSettings({ [target.dataset.setting]: target.checked }));
     if (settings) state.settings = settings;
     else target.checked = !target.checked;
+    if (target.dataset.setting === 'liveScene') syncStudio();
     return;
   }
   if (target.dataset.notifyOnline) {
@@ -1161,6 +1464,16 @@ el.modal.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (isY2K() && !state.modal && el.menuLayer.hidden && !event.altKey && !event.ctrlKey && !event.metaKey &&
+      ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    event.preventDefault();
+    if (!event.repeat) changeTrack(event.key === 'ArrowLeft' ? -1 : 1);
+    return;
+  }
+  if (state.modal?.type === 'gallery' && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    turnPage(event.key === 'ArrowRight' ? 1 : -1);
+    return;
+  }
   if (event.key !== 'Escape') return;
   if (!el.menuLayer.hidden) { closeMenu(); $('.more-button')?.focus(); return; }
   if (state.modal) { closeModal(); return; }
@@ -1183,6 +1496,7 @@ api.onGameState((gameId, gameState) => {
 });
 api.onGameRunning((gameId, running) => {
   if (running) state.running.add(gameId); else state.running.delete(gameId);
+  syncStudio();
   if (gameId === state.selected) renderAction();
   if (state.update.info) renderUpdate();
 });
@@ -1254,11 +1568,12 @@ fitToWindow();
   state.catalog = info.catalog;
   state.games = info.games;
   state.settings = info.settings;
+  state.settings.liveScene ??= true;
   state.running = new Set(info.running);
   state.selected = game(info.settings.selectedGame) ? info.settings.selectedGame : state.catalog[0]?.id;
   state.ready = true;
   document.body.classList.toggle('mac', info.platform === 'darwin');
-  renderAll();
+  applySkin();
   el.home.classList.add('entering');
   refreshLobby();
   // 启动几秒后在后台检查启动器更新。

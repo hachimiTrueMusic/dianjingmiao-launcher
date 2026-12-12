@@ -1,6 +1,6 @@
 [package]
 name = "dianjingmiao-launcher"
-version = "1.0.10"
+version = "1.0.11"
 description = "电警喵游戏启动器"
 edition = "2021"
 

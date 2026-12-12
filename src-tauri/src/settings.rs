@@ -56,6 +56,10 @@ pub fn games_info(catalog: &Value) -> Vec<GameInfo> {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    pub skin: String,
+    pub aero_artwork: bool,
+    pub y2k_artwork: bool,
+    pub live_scene: bool,
     pub auto_start: bool,
     pub restore_after_game: bool,
     pub close_action: String,
@@ -75,6 +79,10 @@ pub struct Settings {
 impl Settings {
     pub fn defaults(data_dir: &Path) -> Self {
         Settings {
+            skin: "classic".into(),
+            aero_artwork: false,
+            y2k_artwork: false,
+            live_scene: true,
             auto_start: false,
             restore_after_game: true,
             close_action: "tray".into(),
@@ -122,6 +130,12 @@ impl Settings {
         flag("notifyDownload", &mut next.notify_download);
         flag("notifyUpdate", &mut next.notify_update);
         flag("cloudSave", &mut next.cloud_save);
+        flag("aeroArtwork", &mut next.aero_artwork);
+        flag("y2kArtwork", &mut next.y2k_artwork);
+        flag("liveScene", &mut next.live_scene);
+        if let Some(skin @ ("classic" | "aero" | "y2k")) = patch.get("skin").and_then(Value::as_str) {
+            next.skin = skin.into();
+        }
         if let Some(action) = patch.get("closeAction").and_then(Value::as_str) {
             if action == "tray" || action == "quit" {
                 next.close_action = action.into();
@@ -162,6 +176,31 @@ mod tests {
     fn app_config_is_valid() {
         let config = AppConfig::load().unwrap();
         assert_eq!(config.launcher_id, "dianjingmiao-launcher");
+    }
+
+    #[test]
+    fn skin_migrates_and_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(Settings::file(dir.path()), r#"{"selectedGame":"demo"}"#).unwrap();
+        let classic = Settings::load(dir.path());
+        assert_eq!(classic.skin, "classic");
+        let aero = classic.patched(&json!({"skin":"aero", "aeroArtwork":true}));
+        aero.save(dir.path()).unwrap();
+        let saved = Settings::load(dir.path());
+        assert_eq!(saved.skin, "aero");
+        assert_eq!(saved.selected_game.as_deref(), Some("demo"));
+        assert_eq!(saved.patched(&json!({"skin":"unknown", "aeroArtwork":1})), saved);
+        let y2k = saved.patched(&json!({"skin":"y2k"}));
+        assert!(!y2k.y2k_artwork);
+        assert!(y2k.live_scene);
+        y2k.patched(&json!({"y2kArtwork":true,"liveScene":false})).save(dir.path()).unwrap();
+        let loaded = Settings::load(dir.path());
+        assert_eq!(loaded.skin, "y2k");
+        assert!(loaded.y2k_artwork);
+        assert!(!loaded.live_scene);
+        let restored = loaded.patched(&json!({"skin":"classic","y2kArtwork":false}));
+        assert!(restored.aero_artwork);
+        assert_eq!(restored.skin, "classic");
     }
 
     #[test]
