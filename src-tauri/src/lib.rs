@@ -845,6 +845,20 @@ fn game_repair(state: State<'_, AppState>, game_id: String) -> CmdResult<()> {
     Ok(())
 }
 
+/// 使用已有的游戏文件夹：选择文件夹 → 登记为安装位置 → 校验并补齐缺少或损坏的文件。取消选择时返回 None。
+#[tauri::command]
+async fn game_locate(app: AppHandle, state: State<'_, AppState>, game_id: String) -> CmdResult<Option<String>> {
+    if state.running.lock().unwrap().contains(&game_id) {
+        return Err("请先退出游戏。".into());
+    }
+    let picked = app.dialog().file().set_title("选择已有的游戏文件夹").blocking_pick_folder();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    let dir = state.games.locate(&game_id, &path).await?;
+    let task = state.games.start(&game_id, false)?;
+    tauri::async_runtime::spawn(task);
+    Ok(Some(dir.to_string_lossy().into_owned()))
+}
+
 #[tauri::command]
 fn game_pause(state: State<'_, AppState>, game_id: String) {
     state.games.pause(&game_id);
@@ -1282,6 +1296,7 @@ pub fn run() {
             game_repair,
             game_pause,
             game_uninstall,
+            game_locate,
             game_check_updates,
             game_open_folder,
             game_launch,

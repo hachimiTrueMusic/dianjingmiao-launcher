@@ -39,7 +39,7 @@ async function seedGame(dataDir, { id = 'demo', files, saves } = {}) {
   store.putCatalog(developer, id, { name: id, artwork: sha256(art) });
   if (files) {
     for (const bytes of Object.values(files)) await put(bytes);
-    store.publish(developer, id, {
+    await store.publish(developer, id, {
       version: '1.0.0', exe: Object.keys(files)[0], saves,
       files: Object.entries(files).map(([path, bytes]) => ({ path, size: bytes.length, sha256: sha256(bytes) })),
     });
@@ -414,6 +414,163 @@ test('开发者发布工具：store + release + status', async (t) => {
   const manifest = (await json(await call(server, '/v1/games/my-game/package'))).body;
   assert.deepEqual(manifest.files.map((f) => f.path), ['assets/a.dat', 'MyGame.exe']);
   assert.deepEqual(manifest.notes, []);
+});
+
+test('合包：小文件合成包，清单带包内位置；旧版启动器仍可逐个下载；内容不符的版本被拒绝', async (t) => {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { zstdCompressSync } = require('node:zlib');
+  const dataDir = tmp(t);
+  const store = require('../server/dev-store.cjs').createDevStore({ dataDir });
+  const token = store.addDeveloper('合包');
+  const server = await startServer({ database: ':memory:', dataDir });
+  t.after(() => server.close());
+
+  const project = tmp(t);
+  mkdirSync(join(project, 'build', 'img'), { recursive: true });
+  const text = Buffer.from('{"tiles":[' + '1,0,0,1,'.repeat(4000) + '1]}');
+  const big = Buffer.alloc(2 * 1024 ** 2, 7);
+  writeFileSync(join(project, 'build', 'Game.exe'), 'MZ');
+  writeFileSync(join(project, 'build', 'map.json'), text);
+  writeFileSync(join(project, 'build', 'img', 'a.webp'), webp('aaaa'.repeat(100)));
+  writeFileSync(join(project, 'build', 'img', 'same.webp'), webp('aaaa'.repeat(100)));
+  writeFileSync(join(project, 'build', 'big.bin'), big);
+  writeFileSync(join(project, 'djm.json'), JSON.stringify({ server: server.url, game: 'packed', build: 'build', exe: 'Game.exe' }));
+  const cli = (...args) => promisify(execFile)(process.execPath, [join(__dirname, '..', 'tools', 'djm-publish.cjs'), ...args], { cwd: project, env: { ...process.env, DJM_TOKEN: token } });
+  assert.match((await cli('release', '1.0.0')).stdout, /合包：4 个小文件 → 1 个包.*另有 1 个文件单独下载/s);
+
+  const manifest = (await json(await call(server, '/v1/games/packed/package'))).body;
+  const byPath = Object.fromEntries(manifest.files.map((f) => [f.path, f]));
+  assert.equal(manifest.packs.length, 1);
+  const [pack] = manifest.packs;
+  assert.equal(byPath['big.bin'].pack, undefined);
+  assert.equal(byPath['map.json'].pack, pack.sha256);
+  assert.equal(byPath['map.json'].encoding, 'zstd');
+  assert.ok(byPath['map.json'].length < text.length / 10);
+  assert.equal(byPath['img/a.webp'].encoding, undefined);
+  assert.equal(byPath['img/a.webp'].offset, byPath['img/same.webp'].offset);
+
+  // 新版启动器：按区间下载合包。
+  const packed = byPath['img/a.webp'];
+  const range = await call(server, pack.url, { headers: { Range: `bytes=${packed.offset}-${packed.offset + packed.length - 1}` } });
+  assert.equal(range.status, 206);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), webp('aaaa'.repeat(100)));
+  // 旧版启动器：逐个文件下载（服务端从包里取出、解压），也支持续传。
+  for (const [path, bytes] of [['map.json', text], ['img/a.webp', webp('aaaa'.repeat(100))], ['big.bin', big]]) {
+    const whole = await call(server, byPath[path].url);
+    assert.equal(whole.status, 200);
+    assert.deepEqual(Buffer.from(await whole.arrayBuffer()), bytes, path);
+  }
+  const tail = await call(server, byPath['map.json'].url, { headers: { Range: 'bytes=10-' } });
+  assert.equal(tail.status, 206);
+  assert.deepEqual(Buffer.from(await tail.arrayBuffer()), text.subarray(10));
+
+  // 清单中的位置与包的内容不符：拒绝发布。
+  const developer = store.authenticate(`Bearer ${token}`);
+  const bogus = zstdCompressSync(Buffer.from('not the map'));
+  const put = (bytes) => store.putBlob(sha256(bytes), Object.assign(Readable.from([bytes]), { headers: { 'content-length': String(bytes.length) } }));
+  const exe = Buffer.from('MZ');
+  const bogusPack = Buffer.concat([exe, bogus]);
+  await put(bogusPack);
+  const release = (files) => store.publish(developer, 'packed', { version: '1.0.1', exe: 'Game.exe', packs: [{ sha256: sha256(bogusPack), size: bogusPack.length }], files });
+  const exeEntry = { path: 'Game.exe', size: 2, sha256: sha256(exe), pack: sha256(bogusPack), offset: 0, length: 2 };
+  await assert.rejects(release([exeEntry, { path: 'map.json', size: text.length, sha256: sha256(text), pack: sha256(bogusPack), offset: 2, length: bogus.length, encoding: 'zstd' }]), /与清单不一致/);
+  await assert.rejects(release([exeEntry, { path: 'map.json', size: text.length, sha256: sha256(text), pack: sha256(bogusPack), offset: 2, length: bogusPack.length }]), /位置无效/);
+  await assert.rejects(release([{ ...exeEntry, pack: sha256('other') }]), /不在 packs 中/);
+});
+
+test('下载中转：设置 blobBase 后清单中的下载地址指向中转，本服务仍可直接下载', async (t) => {
+  const exe = Buffer.from('MZ mirror');
+  const dataDir = await seedGame(tmp(t), { id: 'mirrored', files: { 'Game.exe': exe } });
+  const server = await startServer({ database: ':memory:', dataDir, blobBase: 'https://mirror.example:9443' });
+  t.after(() => server.close());
+  const manifest = (await json(await call(server, '/v1/games/mirrored/package'))).body;
+  assert.equal(manifest.files[0].url, `https://mirror.example:9443/blobs/${sha256(exe)}`);
+  assert.equal((await call(server, `/blobs/${sha256(exe)}`)).status, 200);
+});
+
+// 模拟开发者自己的下载源：静态文件服务器（支持 Range）。
+async function staticServer(t, root) {
+  const http = require('node:http');
+  const { readFileSync, existsSync, statSync } = require('node:fs');
+  const server = http.createServer((req, res) => {
+    const path = join(root, decodeURIComponent(new URL(req.url, 'http://x').pathname));
+    if (!existsSync(path) || !statSync(path).isFile()) { res.writeHead(404); res.end(); return; }
+    const data = readFileSync(path);
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+    if (m) {
+      const end = m[2] ? Math.min(Number(m[2]), data.length - 1) : data.length - 1;
+      res.writeHead(206, { 'Content-Range': `bytes ${m[1]}-${end}/${data.length}`, 'Content-Length': end - Number(m[1]) + 1 });
+      res.end(data.subarray(Number(m[1]), end + 1));
+    } else {
+      res.writeHead(200, { 'Content-Length': data.length });
+      res.end(data);
+    }
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => server.close());
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+test('开发者下载源：合包导出后上传到自己的服务器、按路径下载；可选平台备用；内容不符时拒绝', async (t) => {
+  const { execFile } = require('node:child_process');
+  const { promisify } = require('node:util');
+  const { cpSync, readdirSync } = require('node:fs');
+  const dataDir = tmp(t);
+  const store = require('../server/dev-store.cjs').createDevStore({ dataDir });
+  const token = store.addDeveloper('自建下载源');
+  const server = await startServer({ database: ':memory:', dataDir, blobBase: 'https://mirror.example:9443' });
+  t.after(() => server.close());
+  const cdnRoot = tmp(t);
+  const cdn = await staticServer(t, cdnRoot);
+
+  const project = tmp(t);
+  mkdirSync(join(project, 'build', 'data'), { recursive: true });
+  const text = Buffer.from('{"map":[' + '0,1,'.repeat(3000) + '0]}');
+  const big = Buffer.alloc(2 * 1024 ** 2, 3);
+  writeFileSync(join(project, 'build', 'Game.exe'), 'MZ cdn');
+  writeFileSync(join(project, 'build', 'data', 'map 1.json'), text);
+  writeFileSync(join(project, 'build', 'data', 'big.bin'), big);
+  const cli = (...args) => promisify(execFile)(process.execPath, [join(__dirname, '..', 'tools', 'djm-publish.cjs'), ...args], { cwd: project, env: { ...process.env, DJM_TOKEN: token } });
+  const config = (download) => writeFileSync(join(project, 'djm.json'), JSON.stringify({ server: server.url, game: 'self-hosted', build: 'build', exe: 'Game.exe', download }));
+
+  // 合包，不上传到平台：下载源上还没有文件时导出并停下。
+  mkdirSync(join(cdnRoot, 'packs'));
+  config({ base: `${cdn}/packs`, mode: 'packs' });
+  await assert.rejects(cli('release', '1.0.0'), /下载源上还缺 2 个文件.*已导出到/s);
+  assert.equal(readdirSync(join(project, 'djm-export')).length, 2);
+  cpSync(join(project, 'djm-export'), join(cdnRoot, 'packs'), { recursive: true });
+  assert.match((await cli('release', '1.0.0')).stdout, /下载源上 2 个文件已齐全.*玩家从 http:\/\/127\.0\.0\.1:\d+\/packs\/ 下载（平台上没有备用副本）/s);
+  let manifest = (await json(await call(server, '/v1/games/self-hosted/package'))).body;
+  const [pack] = manifest.packs;
+  assert.ok(pack.url.startsWith(`${cdn}/packs/`) && pack.fallback === undefined);
+  const map = manifest.files.find((f) => f.path === 'data/map 1.json');
+  assert.equal(map.pack, pack.sha256);
+  assert.equal(manifest.files.find((f) => f.path === 'data/big.bin').url, `${cdn}/packs/${sha256(big)}`);
+  assert.equal(store.missingBlobs([{ sha256: pack.sha256, size: pack.size }]).length, 1, '平台上没有合包');
+
+  // 按路径，同时上传到平台：平台地址作为备用。
+  cpSync(join(project, 'build'), join(cdnRoot, 'v2'), { recursive: true });
+  config({ base: `${cdn}/v2/`, mode: 'files', upload: true });
+  assert.match((await cli('release', '1.0.1')).stdout, /失败时改从平台下载/);
+  manifest = (await json(await call(server, '/v1/games/self-hosted/package'))).body;
+  const map2 = manifest.files.find((f) => f.path === 'data/map 1.json');
+  assert.equal(map2.url, `${cdn}/v2/data/map%201.json`);
+  assert.equal(map2.fallback, `https://mirror.example:9443/blobs/${sha256(text)}`);
+  assert.equal(manifest.packs, undefined);
+
+  // 下载源上的文件与清单不符：拒绝发布。
+  writeFileSync(join(cdnRoot, 'v2', 'Game.exe'), 'MZ tampered');
+  const developer = store.authenticate(`Bearer ${token}`);
+  const exe = Buffer.from('MZ cdn');
+  await assert.rejects(store.publish(developer, 'self-hosted', {
+    version: '1.0.2', exe: 'Game.exe', download: { base: `${cdn}/v2/`, mode: 'files' },
+    files: [{ path: 'Game.exe', size: exe.length, sha256: sha256(exe) }],
+  }), /不一致/);
+  await assert.rejects(store.publish(developer, 'self-hosted', {
+    version: '1.0.2', exe: 'Game.exe', download: { base: 'ftp://x/', mode: 'files' },
+    files: [{ path: 'Game.exe', size: exe.length, sha256: sha256(exe) }],
+  }), /download\.base/);
 });
 
 test('HTTPS：HTTP/2 与 HTTP/1.1 都可用，HTTP/2 支持 Range', async (t) => {

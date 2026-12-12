@@ -1,6 +1,6 @@
 [package]
 name = "dianjingmiao-launcher"
-version = "1.0.8"
+version = "1.0.10"
 description = "电警喵游戏启动器"
 edition = "2021"
 
@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 futures-util = "0.3.34"
 hex = "0.4.3"
+ruzstd = "0.9.1"
 keyring = { version = "3", features = ["windows-native"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "http2"] }
 serde = { version = "1.0.229", features = ["derive"] }

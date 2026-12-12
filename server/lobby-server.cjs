@@ -199,7 +199,7 @@ async function handleDev(req, res, path, dev, live) {
     return;
   }
   if (game && game[2] === 'releases' && req.method === 'POST') {
-    respond(res, 201, dev.publish(developer, decodeURIComponent(game[1]), body));
+    respond(res, 201, await dev.publish(developer, decodeURIComponent(game[1]), body));
     return;
   }
   respond(res, 404, { message: '接口不存在。' });
@@ -334,9 +334,9 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
 async function startServer({
   database, host = '127.0.0.1', port = 0, packageRate = 0,
   launcherUpdateDir = join(__dirname, 'launcher-update'), publicUrl,
-  dataDir = join(__dirname, '..', '.data'), tls, minLauncherVersion = null, clock = () => Date.now(),
+  dataDir = join(__dirname, '..', '.data'), tls, minLauncherVersion = null, clock = () => Date.now(), blobBase,
 } = {}) {
-  const dev = createDevStore({ dataDir });
+  const dev = createDevStore({ dataDir, blobBase });
   const launcherUpdates = createLauncherUpdates({ dir: launcherUpdateDir, publicUrl });
   const live = createLiveRooms();
   // 登录票据的签名私钥保存在数据目录（内存数据库的测试使用临时密钥）。
@@ -383,6 +383,8 @@ if (require.main === module) {
     publicUrl: process.env.LAUNCHER_PUBLIC_URL || undefined,
     dataDir: process.env.LAUNCHER_DATA || undefined,
     minLauncherVersion: process.env.LAUNCHER_MIN_VERSION || null,
+    // 安装包文件的下载中转（见 dev-store.cjs 的 blobBase），例如 https://us.pheobe.net:9443
+    blobBase: (process.env.LAUNCHER_BLOB_BASE || '').replace(/\/$/, ''),
     tls: process.env.LAUNCHER_TLS_CERT ? { cert: process.env.LAUNCHER_TLS_CERT, key: process.env.LAUNCHER_TLS_KEY } : undefined,
   }).then(({ port }) => {
     console.log(`电警喵启动器服务 http://127.0.0.1:${port}`);

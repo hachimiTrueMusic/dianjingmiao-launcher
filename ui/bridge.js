@@ -38,6 +38,8 @@
       uninstall: (gameId) => call('game_uninstall', { gameId }),
       launch: (gameId, join = null) => act('game_launch', { gameId, join }),
       openFolder: (gameId) => act('game_open_folder', { gameId }),
+      // 选择已有的游戏文件夹（别人发来的、装在其他位置的）；取消选择时返回 null，否则返回实际使用的目录。
+      locate: (gameId) => call('game_locate', { gameId }),
       checkUpdates: () => call('game_check_updates'),
     },
     lobby: (method, path, body) => call('lobby', { method, path, body: body ?? null }),

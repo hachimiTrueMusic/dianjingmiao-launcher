@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const META_DIR: &str = ".launcher";
+/// 由玩家选择的已有游戏目录（见 GameManager::locate）带有这个标记：安装未完成时卸载不删除整个目录。
+const LOCATED_MARK: &str = "located";
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -35,13 +37,35 @@ pub struct GameState {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManifestFile {
     pub path: String,
     pub size: u64,
     pub sha256: String,
     #[serde(default, skip_serializing)]
     pub url: String,
+    /// 备用下载地址：url 是开发者自己的下载源时，平台也存有这个文件则给出平台地址，主地址连续失败后改用它。
+    #[serde(default, skip_serializing)]
+    pub fallback: Option<String>,
+    /// 所在合包的 sha256（小文件由发布工具合成包，见 server/dev-store.cjs）；没有时单独下载。
+    #[serde(default, skip_serializing)]
+    pub pack: Option<String>,
+    /// 在包中的位置与长度（字节，压缩后）。
+    #[serde(default, skip_serializing)]
+    pub offset: u64,
+    #[serde(default, skip_serializing)]
+    pub length: u64,
+    /// 没有表示原样存放；"zstd" 表示单独压缩。
+    #[serde(default, skip_serializing)]
+    pub encoding: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PackInfo {
+    pub sha256: String,
+    pub url: String,
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +79,8 @@ pub struct Manifest {
     /// 云存档位置（可选），安装时原样写入 .launcher/saves.json（读取时再校验），见 cloud_save.rs。
     #[serde(default)]
     pub saves: Option<serde_json::Value>,
+    #[serde(default)]
+    pub packs: Vec<PackInfo>,
 }
 
 pub struct Installed {
@@ -64,8 +90,132 @@ pub struct Installed {
     pub files: Vec<ManifestFile>,
 }
 
-/// 同时下载的文件数。
-const PARALLEL: usize = 16;
+/// 同时进行的下载（单个文件或合包中的一段）。服务端是 HTTP/2，这些请求共用一条连接，
+/// 多开几乎没有代价，却能把远距离服务器的往返等待摊薄。
+const PARALLEL: usize = 64;
+/// 下载用的连接数：HTTP/2 下同一个客户端的所有请求共用一条 TCP 连接，线路丢包时一条连接很快就被限住，
+/// 所以开几个客户端，把下载任务轮流分给它们。
+const CONNECTIONS: usize = 6;
+/// 合包中两个要下载的文件相隔不超过这么多字节时，连同中间的字节一次下载，少一次请求。
+const PACK_GAP: u64 = 256 * 1024;
+/// 一次请求最多下载合包中的这么多字节。
+const PACK_RUN_MAX: u64 = 32 * 1024 * 1024;
+
+/// 合包中的一个文件内容（多个路径可能内容相同，共用一个条目）。
+#[derive(Debug, Clone, PartialEq)]
+struct PackEntry {
+    offset: u64,
+    length: u64,
+    size: u64,
+    sha256: String,
+    zstd: bool,
+    paths: Vec<String>,
+}
+
+/// 合包中连续的一段：一次 Range 请求，下载后逐个解出其中的文件。
+#[derive(Debug, Clone, PartialEq)]
+struct PackRun {
+    url: String,
+    fallback: Option<String>,
+    start: u64,
+    end: u64,
+    entries: Vec<PackEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Task {
+    File(ManifestFile),
+    Run(PackRun),
+}
+
+impl Task {
+    fn bytes(&self) -> u64 {
+        match self {
+            Task::File(file) => file.size,
+            Task::Run(run) => run.end - run.start,
+        }
+    }
+
+    fn has_fallback(&self) -> bool {
+        match self {
+            Task::File(file) => file.fallback.is_some(),
+            Task::Run(run) => run.fallback.is_some(),
+        }
+    }
+}
+
+/// 把需要下载的文件安排成下载任务：合包里的文件按包内位置合并成连续的段，其余文件单独下载。
+/// 清单中的包地址缺失或压缩方式不认识时，退回单独下载（服务端仍按文件提供）。大的任务先开始。
+fn plan_downloads(pending: Vec<ManifestFile>, packs: &[PackInfo]) -> Vec<Task> {
+    let urls: HashMap<&str, &PackInfo> = packs.iter().map(|p| (p.sha256.as_str(), p)).collect();
+    let mut by_pack: std::collections::BTreeMap<String, std::collections::BTreeMap<(u64, u64), PackEntry>> = Default::default();
+    let mut tasks = vec![];
+    for file in pending {
+        let zstd = match file.encoding.as_deref() {
+            None => false,
+            Some("zstd") => true,
+            Some(_) => {
+                tasks.push(Task::File(file));
+                continue;
+            }
+        };
+        let Some(pack) = file.pack.clone().filter(|p| urls.contains_key(p.as_str())) else {
+            tasks.push(Task::File(file));
+            continue;
+        };
+        if !zstd && file.length != file.size {
+            tasks.push(Task::File(file));
+            continue;
+        }
+        let entry = by_pack.entry(pack).or_default().entry((file.offset, file.length)).or_insert_with(|| PackEntry {
+            offset: file.offset,
+            length: file.length,
+            size: file.size,
+            sha256: file.sha256.clone(),
+            zstd,
+            paths: vec![],
+        });
+        if entry.sha256 == file.sha256 && entry.zstd == zstd {
+            entry.paths.push(file.path);
+        } else {
+            tasks.push(Task::File(file));
+        }
+    }
+    for (pack, entries) in by_pack {
+        let info = urls[pack.as_str()];
+        let mut run: Option<PackRun> = None;
+        for entry in entries.into_values() {
+            let end = entry.offset + entry.length;
+            match &mut run {
+                Some(r) if entry.offset >= r.end && entry.offset - r.end <= PACK_GAP && end - r.start <= PACK_RUN_MAX => {
+                    r.end = end;
+                    r.entries.push(entry);
+                }
+                _ => {
+                    tasks.extend(run.take().map(Task::Run));
+                    run = Some(PackRun { url: info.url.clone(), fallback: info.fallback.clone(), start: entry.offset, end, entries: vec![entry] });
+                }
+            }
+        }
+        tasks.extend(run.map(Task::Run));
+    }
+    tasks.sort_by_key(|t| std::cmp::Reverse(t.bytes()));
+    tasks
+}
+
+/// 解出合包中的一个文件并校验大小与 SHA-256。
+fn unpack_entry<'a>(data: &'a [u8], entry: &PackEntry) -> Option<std::borrow::Cow<'a, [u8]>> {
+    use std::io::Read;
+    let content: std::borrow::Cow<[u8]> = if entry.zstd {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(data).ok()?;
+        let mut out = Vec::with_capacity(entry.size as usize);
+        (&mut decoder).take(entry.size + 1).read_to_end(&mut out).ok()?;
+        out.into()
+    } else {
+        data.into()
+    };
+    (content.len() as u64 == entry.size && hex::encode(Sha256::digest(&content)) == entry.sha256).then_some(content)
+}
 
 /// 限速（字节/秒，0 不限）：所有并行下载共用一个时间表，每收到一段数据就预约它占用的发送时间。
 #[derive(Default)]
@@ -122,6 +272,8 @@ pub struct GameManager {
     opts: Options,
     games: Mutex<Vec<GameSpec>>,
     http: reqwest::Client,
+    /// 下载用的客户端（各自一条连接），见 CONNECTIONS。
+    pool: Vec<reqwest::Client>,
     registry: Mutex<HashMap<String, PathBuf>>,
     states: Mutex<HashMap<String, GameState>>,
     tasks: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -136,6 +288,14 @@ impl<E: std::fmt::Display> From<E> for Failure {
     fn from(error: E) -> Self {
         Failure::Failed(error.to_string())
     }
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .http2_adaptive_window(true)
+        .build()
+        .expect("http client")
 }
 
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
@@ -242,11 +402,8 @@ impl GameManager {
         let manager = Arc::new(GameManager {
             games: Mutex::new(Vec::new()),
             // 服务端支持 HTTP/2 时，并行下载复用同一条连接；自适应窗口让远距离连接也能跑满带宽。
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(8))
-                .http2_adaptive_window(true)
-                .build()
-                .expect("http client"),
+            http: http_client(),
+            pool: (0..CONNECTIONS).map(|_| http_client()).collect(),
             registry: Mutex::new(registry),
             states: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
@@ -459,18 +616,18 @@ impl GameManager {
         }
 
         // 2. 并行下载并逐文件校验。游戏多为小文件、服务器又远时，逐个下载的时间几乎全花在网络往返上，
-        //    所以同时下载 PARALLEL 个文件；大文件先开始，限速对所有文件合计生效。
+        //    所以小文件从合包中按段下载，并同时进行 PARALLEL 个下载；限速对所有下载合计生效。
         progress.phase = "downloading";
-        pending.sort_by(|a, b| b.size.cmp(&a.size));
+        let repaired = pending.len();
+        let tasks = plan_downloads(pending, &manifest.packs);
         let started = Instant::now();
         let shared = Mutex::new((progress.clone(), 0u64, Instant::now() - Duration::from_secs(1)));
-        let on_bytes = |delta: i64, resumed: bool| {
+        // done：已完成的文件字节（可为负，续传失败时退回）；received：本次从网络收到的字节（算速度）。
+        let on_bytes = |done: i64, received: u64| {
             let mut guard = shared.lock().unwrap();
             let (p, transferred, last_emit) = &mut *guard;
-            p.done = p.done.saturating_add_signed(delta);
-            if !resumed {
-                *transferred = transferred.saturating_add_signed(delta);
-            }
+            p.done = p.done.saturating_add_signed(done);
+            *transferred += received;
             if last_emit.elapsed() >= Duration::from_millis(200) {
                 p.speed = (*transferred as f64 / started.elapsed().as_secs_f64().max(0.2)) as u64;
                 *last_emit = Instant::now();
@@ -479,12 +636,13 @@ impl GameManager {
         };
         let limiter = Limiter::default();
         let result = {
-            let mut queue = pending.iter();
+            let mut queue = tasks.iter().enumerate();
             let mut running = futures_util::stream::FuturesUnordered::new();
             loop {
                 while running.len() < PARALLEL {
-                    let Some(file) = queue.next() else { break };
-                    running.push(self.download_with_retry(&dir, file, cancel, &on_bytes, &limiter));
+                    let Some((index, task)) = queue.next() else { break };
+                    let http = &self.pool[index % self.pool.len()];
+                    running.push(self.download_with_retry(http, &dir, task, cancel, &on_bytes, &limiter));
                 }
                 match running.next().await {
                     None => break Ok(()),
@@ -499,7 +657,7 @@ impl GameManager {
         // 3. 清理旧版本残留的文件，写入安装记录。
         progress.phase = "finishing";
         report(progress);
-        let wanted: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+        let wanted: std::collections::HashSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
         for old in installed.iter().flat_map(|i| i.files.iter()) {
             if !wanted.contains(&old.path.as_str()) {
                 if let Some(rel) = safe_relative(&old.path) {
@@ -529,18 +687,29 @@ impl GameManager {
         });
         (self.opts.emit)(Event::Finished {
             game_id: game_id.to_string(),
-            repaired: full_verify.then_some(pending.len()),
+            repaired: full_verify.then_some(repaired),
             updated: installed.is_some() && !full_verify,
         });
         Ok(state)
     }
 
-    /// 下载失败（连接中断、校验失败）时重试，最多 3 次；暂停立即返回。
-    async fn download_with_retry(&self, dir: &Path, file: &ManifestFile, cancel: &AtomicBool, on_bytes: &(impl Fn(i64, bool) + Sync), limiter: &Limiter) -> Result<(), Failure> {
+    /// 下载失败（连接中断、校验失败）时重试，最多 3 次；有备用地址时主地址试两次、备用地址再试两次。
+    /// 暂停立即返回。合包的一段重试时跳过已经解出的文件。
+    async fn download_with_retry(&self, http: &reqwest::Client, dir: &Path, task: &Task, cancel: &AtomicBool, on_bytes: &(impl Fn(i64, u64) + Sync), limiter: &Limiter) -> Result<(), Failure> {
         let mut attempt = 1;
+        let attempts = if task.has_fallback() { 4 } else { 3 };
+        let mut unpacked = match task {
+            Task::Run(run) => vec![false; run.entries.len()],
+            Task::File(_) => vec![],
+        };
         loop {
-            match self.download_file(dir, file, cancel, on_bytes, limiter).await {
-                Err(Failure::Failed(_)) if attempt < 3 && !cancel.load(Ordering::SeqCst) => {
+            let fallback = task.has_fallback() && attempt > 2;
+            let result = match task {
+                Task::File(file) => self.download_file(http, dir, file, fallback, cancel, on_bytes, limiter).await,
+                Task::Run(run) => self.download_run(http, dir, run, fallback, &mut unpacked, cancel, on_bytes, limiter).await,
+            };
+            match result {
+                Err(Failure::Failed(_)) if attempt < attempts && !cancel.load(Ordering::SeqCst) => {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_secs(attempt)).await;
                 }
@@ -549,7 +718,91 @@ impl GameManager {
         }
     }
 
-    async fn download_file(&self, dir: &Path, file: &ManifestFile, cancel: &AtomicBool, on_bytes: &(impl Fn(i64, bool) + Sync), limiter: &Limiter) -> Result<(), Failure> {
+    /// 按限速等到这段数据应当收完的时刻；期间暂停则返回 Cancelled。
+    async fn throttle(&self, limiter: &Limiter, bytes: u64, cancel: &AtomicBool) -> Result<(), Failure> {
+        let due = limiter.reserve(bytes, (self.opts.speed_limit)());
+        while Instant::now() < due {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Failure::Cancelled);
+            }
+            tokio::time::sleep((due - Instant::now()).min(Duration::from_millis(100))).await;
+        }
+        Ok(())
+    }
+
+    /// 下载合包中的一段（一次 Range 请求），边收边按顺序解出其中的文件、校验后写入安装目录。
+    /// 内存中只保留当前文件的数据；unpacked 记录已解出的文件，重试时从第一个未解出的文件开始下载。
+    #[allow(clippy::too_many_arguments)]
+    async fn download_run(&self, http: &reqwest::Client, dir: &Path, run: &PackRun, fallback: bool, unpacked: &mut [bool], cancel: &AtomicBool, on_bytes: &(impl Fn(i64, u64) + Sync), limiter: &Limiter) -> Result<(), Failure> {
+        let Some(first) = unpacked.iter().position(|done| !done) else { return Ok(()) };
+        let start = run.entries[first].offset;
+        let mut stream = None;
+        // pos：buf[0] 在包中的位置。
+        let mut pos = start;
+        if run.end > start {
+            let source = if fallback { run.fallback.as_deref().unwrap_or(&run.url) } else { &run.url };
+            let url = url::Url::parse(&(self.opts.server_url)())?.join(source)?;
+            let response = http
+                .get(url)
+                .header("Range", format!("bytes={start}-{}", run.end - 1))
+                .send()
+                .await
+                .map_err(|_| Failure::Failed("下载连接中断。".into()))?;
+            match response.status().as_u16() {
+                206 => {}
+                // 不支持 Range（例如某些镜像）：从包的开头收，跳过前面的字节。
+                200 => pos = 0,
+                code => return Err(Failure::Failed(format!("下载失败（{code}）。"))),
+            }
+            stream = Some(response.bytes_stream());
+        }
+        let mut buf: Vec<u8> = vec![];
+        for (index, entry) in run.entries.iter().enumerate() {
+            if unpacked[index] {
+                continue;
+            }
+            let end = entry.offset + entry.length;
+            loop {
+                // 丢掉这个文件之前的字节（已解出的文件、包中不需要的文件）。
+                let skip = entry.offset.saturating_sub(pos).min(buf.len() as u64);
+                buf.drain(..skip as usize);
+                pos += skip;
+                if pos + buf.len() as u64 >= end {
+                    break;
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(Failure::Cancelled);
+                }
+                let chunk = match stream.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => None,
+                };
+                let chunk = chunk.ok_or_else(|| Failure::Failed("下载连接中断。".into()))?.map_err(|_| Failure::Failed("下载连接中断。".into()))?;
+                buf.extend_from_slice(&chunk);
+                on_bytes(0, chunk.len() as u64);
+                self.throttle(limiter, chunk.len() as u64, cancel).await?;
+            }
+            let Some(content) = unpack_entry(&buf[..entry.length as usize], entry) else {
+                return Err(Failure::Failed(format!("文件校验失败：{}", entry.paths[0])));
+            };
+            for path in &entry.paths {
+                let target = dir.join(safe_relative(path).ok_or_else(|| Failure::Failed("安装路径无效。".into()))?);
+                if let Some(parent) = target.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                let mut part = target.clone().into_os_string();
+                part.push(".part");
+                tokio::fs::write(&part, &content).await?;
+                tokio::fs::rename(&part, &target).await?;
+                on_bytes(entry.size as i64, 0);
+            }
+            unpacked[index] = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_file(&self, http: &reqwest::Client, dir: &Path, file: &ManifestFile, fallback: bool, cancel: &AtomicBool, on_bytes: &(impl Fn(i64, u64) + Sync), limiter: &Limiter) -> Result<(), Failure> {
         let target = dir.join(safe_relative(&file.path).unwrap());
         let mut part = target.clone().into_os_string();
         part.push(".part");
@@ -557,7 +810,8 @@ impl GameManager {
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let url = url::Url::parse(&(self.opts.server_url)())?.join(&file.url)?;
+        let source = if fallback { file.fallback.as_deref().unwrap_or(&file.url) } else { &file.url };
+        let url = url::Url::parse(&(self.opts.server_url)())?.join(source)?;
 
         loop {
             let mut offset = file_size(&part).await.unwrap_or(0);
@@ -568,10 +822,10 @@ impl GameManager {
             let mut hasher = Sha256::new();
             if offset > 0 {
                 hash_into(&part, &mut hasher).await?;
-                on_bytes(offset as i64, true);
+                on_bytes(offset as i64, 0);
             }
             if offset < file.size {
-                let mut request = self.http.get(url.clone());
+                let mut request = http.get(url.clone());
                 if offset > 0 {
                     request = request.header("Range", format!("bytes={offset}-"));
                 }
@@ -581,7 +835,7 @@ impl GameManager {
                 }
                 if offset > 0 && response.status().as_u16() != 206 {
                     // 服务端不支持续传：从头开始。
-                    on_bytes(-(offset as i64), true);
+                    on_bytes(-(offset as i64), 0);
                     tokio::fs::remove_file(&part).await?;
                     continue;
                 }
@@ -595,14 +849,10 @@ impl GameManager {
                     let chunk = chunk.map_err(|_| Failure::Failed("下载连接中断。".into()))?;
                     hasher.update(&chunk);
                     out.write_all(&chunk).await?;
-                    on_bytes(chunk.len() as i64, false);
-                    let due = limiter.reserve(chunk.len() as u64, (self.opts.speed_limit)());
-                    while Instant::now() < due {
-                        if cancel.load(Ordering::SeqCst) {
-                            out.flush().await?;
-                            return Err(Failure::Cancelled);
-                        }
-                        tokio::time::sleep((due - Instant::now()).min(Duration::from_millis(100))).await;
+                    on_bytes(chunk.len() as i64, chunk.len() as u64);
+                    if let Err(error) = self.throttle(limiter, chunk.len() as u64, cancel).await {
+                        out.flush().await?;
+                        return Err(error);
                     }
                 }
                 out.flush().await?;
@@ -614,6 +864,42 @@ impl GameManager {
             tokio::fs::rename(&part, &target).await?;
             return Ok(());
         }
+    }
+
+    /// 使用已有的游戏目录（例如别人发来的、或装在其他位置的游戏文件）：目录中必须有这个版本的启动程序
+    /// （也接受它的上一层目录，自动进入唯一含有启动程序的子目录），以免误选整个磁盘或用户目录。
+    /// 登记为这个游戏的安装位置后，再安装时逐个校验已有文件，只下载缺少或损坏的。返回实际使用的目录。
+    pub async fn locate(&self, game_id: &str, picked: &Path) -> Result<PathBuf, String> {
+        if self.is_busy(game_id) {
+            return Err("请先暂停当前任务。".into());
+        }
+        if self.spec(game_id).is_none_or(|g| !g.released) {
+            return Err("这个游戏还没有发布。".into());
+        }
+        if self.read_installed(game_id).is_some() {
+            return Err("游戏已经安装，先卸载再选择其他目录。".into());
+        }
+        let manifest = self.fetch_manifest(game_id).await?;
+        let exe = safe_relative(&manifest.exe).ok_or("游戏清单无效。")?;
+        let mut candidates = vec![picked.to_path_buf()];
+        if let Ok(entries) = std::fs::read_dir(picked) {
+            let mut subdirs: Vec<PathBuf> = entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+            subdirs.sort();
+            candidates.extend(subdirs);
+        }
+        let dir = candidates
+            .into_iter()
+            .find(|d| d.join(&exe).is_file())
+            .ok_or_else(|| format!("所选文件夹中没有 {}，请选择游戏文件所在的文件夹。", manifest.exe))?;
+        let parent = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+        if !dir.is_absolute() || !is_inside(&parent, &dir) {
+            return Err("不能使用这个文件夹。".into());
+        }
+        tokio::fs::create_dir_all(dir.join(META_DIR)).await.map_err(|e| format!("无法写入所选文件夹：{e}"))?;
+        tokio::fs::write(dir.join(META_DIR).join(LOCATED_MARK), "").await.map_err(|e| format!("无法写入所选文件夹：{e}"))?;
+        self.registry.lock().unwrap().insert(game_id.to_string(), dir.clone());
+        self.save_registry()?;
+        Ok(dir)
     }
 
     pub async fn uninstall(&self, game_id: &str) -> Result<GameState, String> {
@@ -641,6 +927,10 @@ impl GameManager {
                         tokio::fs::remove_dir_all(dir.join(META_DIR)).await.map_err(|e| format!("无法删除游戏文件：{e}"))?;
                         let dir = dir.clone();
                         let _ = tokio::task::spawn_blocking(move || prune_empty_dirs(&dir)).await;
+                    }
+                    // 玩家选择的已有目录、安装（校验）未完成：其中的文件是玩家自己的，只删除启动器记录。
+                    None if dir.join(META_DIR).join(LOCATED_MARK).exists() => {
+                        tokio::fs::remove_dir_all(dir.join(META_DIR)).await.map_err(|e| format!("无法删除启动器记录：{e}"))?
                     }
                     // 安装未完成：游戏从未运行过，整个目录都是下载内容。
                     None => tokio::fs::remove_dir_all(&dir).await.map_err(|e| format!("无法删除游戏文件：{e}"))?,
@@ -706,6 +996,7 @@ mod tests {
     struct Server {
         child: Child,
         url: String,
+        token: String,
     }
 
     impl Drop for Server {
@@ -715,7 +1006,8 @@ mod tests {
     }
 
     /// 启动仓库中的 Node 服务端（随机端口，内存数据库），再用开发者发布工具发布测试游戏 test-game：
-    /// 一个网页游戏（index.html）+ 24 MB 资源文件，版本 1.2.0，带启动参数。
+    /// 一个网页游戏（index.html）+ 24 MB 资源文件（单独下载）+ 200 个小关卡文件和一个与 game.js 内容相同的文件
+    /// （进合包，关卡可压缩），版本 1.2.0，带启动参数。
     fn server(rate: u64, dir: &Path) -> Server {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let data = dir.join("server-data");
@@ -736,7 +1028,7 @@ mod tests {
             }
         };
         std::thread::spawn(move || for _ in lines {});
-        let server = Server { child, url: format!("http://127.0.0.1:{port}") };
+        let mut server = Server { child, url: format!("http://127.0.0.1:{port}"), token: String::new() };
 
         let project = dir.join("project");
         let build = project.join("build");
@@ -745,6 +1037,11 @@ mod tests {
         std::fs::write(build.join("game.js"), "console.log('ok')").unwrap();
         let pak: Vec<u8> = (0..24u32 * 1024 * 1024).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
         std::fs::write(build.join("data/world.pak"), pak).unwrap();
+        std::fs::create_dir_all(build.join("data/levels")).unwrap();
+        for i in 0..200 {
+            std::fs::write(build.join(format!("data/levels/level-{i:03}.json")), level(i)).unwrap();
+        }
+        std::fs::write(build.join("data/copy.js"), "console.log('ok')").unwrap();
         let config = serde_json::json!({
             "server": server.url, "game": "test-game", "build": "build", "exe": "index.html", "args": ["--no-update", "--lang=zh"]
         });
@@ -755,12 +1052,17 @@ mod tests {
             .arg(root.join("tools/djm-publish.cjs"))
             .args(["release", "1.2.0"])
             .current_dir(&project)
-            .env("DJM_TOKEN", token)
+            .env("DJM_TOKEN", &token)
             .stdout(Stdio::null())
             .status()
             .unwrap();
         assert!(publish.success(), "发布测试游戏失败");
+        server.token = token;
         server
+    }
+
+    fn level(i: usize) -> String {
+        format!("{{\"level\":{i},\"tiles\":[{}]}}", vec!["0,1,1,0"; 50 + i].join(","))
     }
 
     fn manager(url: String, dir: &Path, events: Arc<Mutex<Vec<GameState>>>) -> Arc<GameManager> {
@@ -803,9 +1105,21 @@ mod tests {
         games.check_updates().await;
         assert_eq!(games.snapshot()["test-game"].latest_version.as_deref(), Some("1.2.0"));
 
+        // 小文件在合包里（关卡用 zstd 压缩，game.js 与 copy.js 共用一个条目），大文件单独下载。
+        let manifest = games.fetch_manifest("test-game").await.unwrap();
+        assert!(!manifest.packs.is_empty());
+        let by_path: HashMap<&str, &ManifestFile> = manifest.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        assert!(by_path["data/world.pak"].pack.is_none());
+        assert_eq!(by_path["data/levels/level-000.json"].encoding.as_deref(), Some("zstd"));
+        assert_eq!((&by_path["game.js"].pack, by_path["game.js"].offset), (&by_path["data/copy.js"].pack, by_path["data/copy.js"].offset));
+
         let state = games.start("test-game", false).unwrap().await.unwrap();
         assert_eq!(state.state, "installed");
         assert_eq!(state.installed_version.as_deref(), Some("1.2.0"));
+        for i in [0, 77, 199] {
+            assert_eq!(std::fs::read_to_string(dir.path().join(format!("games/test-game/data/levels/level-{i:03}.json"))).unwrap(), level(i));
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("games/test-game/data/copy.js")).unwrap(), "console.log('ok')");
 
         let target = games.launch_target("test-game").unwrap();
         assert!(target.web);
@@ -817,10 +1131,12 @@ mod tests {
         assert_eq!(games.snapshot()["test-game"].state, "installed");
         assert_eq!(games.launch_target("test-game").unwrap().args.len(), 2);
 
-        // 损坏一个文件后校验修复。
+        // 损坏、删除几个文件后校验修复：只从合包中下载它们所在的几段。
         std::fs::write(target.dir.join("game.js"), "broken").unwrap();
+        std::fs::remove_file(target.dir.join("data/levels/level-123.json")).unwrap();
         games.start("test-game", true).unwrap().await.unwrap();
-        assert_ne!(std::fs::read_to_string(target.dir.join("game.js")).unwrap(), "broken");
+        assert_eq!(std::fs::read_to_string(target.dir.join("game.js")).unwrap(), "console.log('ok')");
+        assert_eq!(std::fs::read_to_string(target.dir.join("data/levels/level-123.json")).unwrap(), level(123));
 
         // 游戏运行中生成的文件（存档、录像）不在清单中：卸载后保留，其余内容删除。
         std::fs::write(target.dir.join("profile.txt"), "player").unwrap();
@@ -887,6 +1203,135 @@ mod tests {
             .map(|p| p.done)
             .unwrap();
         assert!(resumed_from >= paused_at.min(4 * 1024 * 1024), "续传应从已下载的位置继续");
+    }
+
+    /// 开发者自己的下载源（按路径）发布时在线、之后挂了：启动器先试两次，再改从平台（备用地址）下载。
+    #[tokio::test]
+    async fn developer_source_falls_back_to_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(0, dir.path());
+        let project = dir.path().join("project");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut cdn = Command::new("python3")
+            .args(["-m", "http.server", &port.to_string(), "--bind", "127.0.0.1"])
+            .current_dir(project.join("build"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("需要 python3 模拟开发者下载源");
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let config = serde_json::json!({
+            "server": server.url, "game": "test-game", "build": "build", "exe": "index.html",
+            "download": { "base": format!("http://127.0.0.1:{port}/"), "mode": "files", "upload": true }
+        });
+        std::fs::write(project.join("djm.json"), config.to_string()).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let publish = Command::new("node")
+            .arg(root.join("tools/djm-publish.cjs"))
+            .args(["release", "1.2.1"])
+            .current_dir(&project)
+            .env("DJM_TOKEN", &server.token)
+            .output()
+            .unwrap();
+        assert!(publish.status.success(), "{}", String::from_utf8_lossy(&publish.stderr));
+        cdn.kill().unwrap();
+        cdn.wait().unwrap();
+
+        let games = manager(server.url.clone(), dir.path(), Default::default());
+        let manifest = games.fetch_manifest("test-game").await.unwrap();
+        assert!(manifest.files.iter().all(|f| f.url.starts_with(&format!("http://127.0.0.1:{port}/")) && f.fallback.is_some()));
+        let state = games.start("test-game", false).unwrap().await.unwrap();
+        assert_eq!(state.state, "installed");
+        assert_eq!(state.installed_version.as_deref(), Some("1.2.1"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("games/test-game/data/levels/level-042.json")).unwrap(), level(42));
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn locate_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(0, dir.path());
+        let games = manager(server.url.clone(), dir.path(), Default::default());
+
+        // 文件夹里没有启动程序：拒绝（避免误选整个磁盘或用户目录）。
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(empty.join("sub")).unwrap();
+        assert!(games.locate("test-game", &empty).await.unwrap_err().contains("index.html"));
+
+        // 别人发来的游戏文件夹，放在任意位置；选它的上一层也可以。有一个文件损坏、一个缺失。
+        let mine = dir.path().join("我的游戏");
+        let game_dir = mine.join("Test Game");
+        copy_dir(&dir.path().join("project/build"), &game_dir);
+        std::fs::write(game_dir.join("game.js"), "broken").unwrap();
+        std::fs::remove_file(game_dir.join("data/levels/level-005.json")).unwrap();
+        std::fs::write(game_dir.join("notes.txt"), "mine").unwrap();
+        assert_eq!(games.locate("test-game", &mine).await.unwrap(), game_dir);
+
+        // 还没校验完就卸载：文件是玩家自己的，只删除启动器记录。
+        games.uninstall("test-game").await.unwrap();
+        assert!(game_dir.join("notes.txt").exists() && game_dir.join("index.html").exists() && !game_dir.join(META_DIR).exists());
+
+        // 校验后补齐缺少和损坏的文件，以后就从这个目录启动。
+        games.locate("test-game", &game_dir).await.unwrap();
+        let state = games.start("test-game", false).unwrap().await.unwrap();
+        assert_eq!(state.state, "installed");
+        assert_eq!(state.path.as_deref(), Some(game_dir.to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read_to_string(game_dir.join("game.js")).unwrap(), "console.log('ok')");
+        assert_eq!(std::fs::read_to_string(game_dir.join("data/levels/level-005.json")).unwrap(), level(5));
+        assert_eq!(games.launch_target("test-game").unwrap().dir, game_dir);
+        assert!(games.locate("test-game", &game_dir).await.is_err(), "已安装时不能再换目录");
+    }
+
+    fn packed(path: &str, pack: &str, offset: u64, length: u64, sha: &str) -> ManifestFile {
+        ManifestFile { path: path.into(), size: length, sha256: sha.into(), url: format!("/blobs/{sha}"), pack: Some(pack.into()), offset, length, encoding: None, fallback: None }
+    }
+
+    #[test]
+    fn plan_merges_pack_entries() {
+        let packs = vec![PackInfo { sha256: "p1".into(), url: "https://cdn.example/p1".into(), fallback: Some("/blobs/p1".into()) }];
+        let pending = vec![
+            packed("a", "p1", 0, 100, "sa"),
+            packed("b", "p1", 100, 50, "sb"),
+            packed("b-copy", "p1", 100, 50, "sb"),
+            // 与前一个相隔超过 PACK_GAP：另起一段。
+            packed("c", "p1", 150 + PACK_GAP + 1, 10, "sc"),
+            // 包不在清单的 packs 中、压缩方式不认识：单独下载。
+            packed("d", "p2", 0, 10, "sd"),
+            ManifestFile { encoding: Some("lzma".into()), ..packed("e", "p1", 500, 10, "se") },
+            ManifestFile { path: "big".into(), size: 5000, sha256: "sbig".into(), url: "/blobs/sbig".into(), pack: None, offset: 0, length: 0, encoding: None, fallback: None },
+        ];
+        let tasks = plan_downloads(pending, &packs);
+        assert_eq!(tasks.len(), 5);
+        assert!(matches!(&tasks[0], Task::File(f) if f.path == "big"));
+        let runs: Vec<&PackRun> = tasks.iter().filter_map(|t| if let Task::Run(r) = t { Some(r) } else { None }).collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].start, runs[0].end, runs[0].entries.len()), (0, 150, 2));
+        assert_eq!(runs[0].entries[1].paths, vec!["b".to_string(), "b-copy".to_string()]);
+        assert_eq!((runs[0].url.as_str(), runs[0].fallback.as_deref()), ("https://cdn.example/p1", Some("/blobs/p1")));
+        assert_eq!(runs[1].start, 150 + PACK_GAP + 1);
+        let singles: Vec<&str> = tasks.iter().filter_map(|t| if let Task::File(f) = t { Some(f.path.as_str()) } else { None }).collect();
+        assert_eq!(singles, vec!["big", "d", "e"]);
+    }
+
+    #[test]
+    fn unpack_checks_content() {
+        let data = b"hello";
+        let entry = PackEntry { offset: 0, length: 5, size: 5, sha256: hex::encode(Sha256::digest(data)), zstd: false, paths: vec!["x".into()] };
+        assert_eq!(unpack_entry(data, &entry).as_deref(), Some(&data[..]));
+        assert!(unpack_entry(b"hellp", &entry).is_none());
+        assert!(unpack_entry(b"hello", &PackEntry { zstd: true, ..entry }).is_none());
     }
 
     #[tokio::test]

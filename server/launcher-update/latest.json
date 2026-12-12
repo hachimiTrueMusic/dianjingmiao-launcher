@@ -1,11 +1,11 @@
 {
-  "version": "1.0.8",
-  "notes": "云存档改为由游戏在存档点通知启动器后再备份，备份时显示存档点名称；同一游戏每分钟最多备份 1 次、每天 60 次，太频繁的保存会合并后上传最新一份；只有云端被其他电脑更新过时，开始游戏前才会让你选择存档。",
-  "pub_date": "2026-12-07T16:42:13Z",
+  "version": "1.0.10",
+  "notes": "下载更稳更快：同时使用多条连接；可以直接使用已有的游戏文件：游戏页「已有游戏文件？选择文件夹」；支持开发者自己的下载源",
+  "pub_date": "2026-12-08T14:05:39Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "DJMLauncher_1.0.8_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlhhMkxMVHc1KzhFMlVPTXZDZEVTVlhNSkdPV2twUUJpdnpLYktWVG4yZGliTTB0aS93ZVhWMEFaM28wQ1hCYjJGc0V6VGlQS1QyZ0phVHhONEVNandNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjYxNzMzCWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC44X3g2NC1zZXR1cC5leGUJdmVyc2lvbjoxLjAuOAppTFVMSEduT3h3QTE4dnZ0dzJ0aWtDOVFkcUhmTks2SVVKdktUcXl0WURMRTBOODZBVzFweUFuUDR2NHI5cDF3V1ZucmUvM3ZkQ2d0aTNJT0dmTnlCZz09Cg=="
+      "url": "DJMLauncher_1.0.10_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlRvZDZjTWNreWtnalFzUDdXbnQyeGxSdE15cVR6UElkcVUrUjlVOEE2VUtHTU5JVnk5QzIwNVFPZUhLQzdvZnhsOVdjU09HZ0JCN1FGNWRhV1RiR0FJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzM4NzI5CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjEwCmNTNHBzMGR3bkpyMjkxMXJ2N1pWczgwaTlPdndzcThPTkx6UHF3amNFNXpRTm1XS2ovWFJONWc3ZXI1V0EyZzk2cVA5TG9rUkRKMUw4MWJiaGUyNUJ3PT0K"
     }
   }
 }

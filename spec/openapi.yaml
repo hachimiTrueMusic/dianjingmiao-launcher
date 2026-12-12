@@ -594,7 +594,145 @@ components:
               path: {type: string, description: Relative path inside the install folder.}
               size: {type: integer, minimum: 0}
               sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
-              url: {type: string, description: Download URL, absolute or relative to the server.}
+              url: {type: string, description: Download URL of this file alone, absolute or relative to the server (the developer's own download source when the release has one).}
+              fallback: {type: string, description: 'Platform URL of the same file, when the release has a developer download source and the files are also on the platform; launchers use it after the main URL fails.'}
+              pack: {type: string, pattern: '^[0-9a-f]{64}
+      type: object
+      description: Where the game keeps its saves (declared with the release, enables cloud saves).
+      required: [root]
+      properties:
+        root: {type: string, pattern: '^\{(appdata|localappdata|userprofile|documents|savedgames|install)\}(/[^/]+)*$', example: '{appdata}/MyGame'}
+        include: {type: array, maxItems: 32, items: {type: string}, description: Files or folders to back up (* is a wildcard); all files when empty}
+        exclude: {type: array, maxItems: 32, items: {type: string}}
+        upload: {type: string, enum: [game, exit], default: game, description: 'game: upload when the game asks the launcher (DJM_SAVE_API); exit: upload after every game exit'}
+    CloudSaveLimits:
+      type: object
+      required: [maxBytes, maxFiles, history, minIntervalSeconds, dailyUploads]
+      properties:
+        maxBytes: {type: integer, example: 33554432}
+        maxFiles: {type: integer, example: 2000}
+        history: {type: integer, example: 3, description: Backups kept per player and game}
+        minIntervalSeconds: {type: integer, example: 60}
+        dailyUploads: {type: integer, example: 60, description: Per Beijing-time calendar day}
+    BeijingTime:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$'
+      example: '2026-12-07T20:31:05+08:00'
+    CloudSave:
+      type: object
+      required: [gameId, sha256, fingerprint, size, files, modifiedAt, uploadedAt, device]
+      properties:
+        gameId: {type: string}
+        sha256: {type: string, description: SHA-256 of the archive}
+        fingerprint: {type: string, description: 'SHA-256 of "<path>\t<sha256>\n" for every file, sorted by path bytes; depends only on paths and contents'}
+        size: {type: integer}
+        files: {type: integer}
+        modifiedAt: {$ref: '#/components/schemas/BeijingTime'}
+        uploadedAt: {$ref: '#/components/schemas/BeijingTime'}
+        device: {type: string}
+        label: {type: string, description: Save point name given by the game (may be empty)}
+        trigger: {type: string, enum: [game, exit, manual]}
+    LiveRoom:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, players, maxPlayers, status, joinable]
+      properties:
+        kind: {const: live}
+        roomId: {$ref: '#/components/schemas/RoomId'}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time, description: Time of the last report}
+        players: {type: integer}
+        maxPlayers: {type: integer}
+        status: {enum: [waiting, playing]}
+        joinable: {type: boolean}
+    Post:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, owner]
+      properties:
+        kind: {const: post}
+        roomId: {type: string}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time}
+        owner: {$ref: '#/components/schemas/Profile'}
+, description: 'SHA-256 of the pack holding this file (small files are packed). Launchers that support packs download byte ranges of the pack instead of url.'}
+              offset: {type: integer, minimum: 0, description: Byte offset of the file inside the pack.}
+              length: {type: integer, minimum: 0, description: Bytes the file takes inside the pack (compressed size when encoded).}
+              encoding: {type: string, enum: [zstd], description: 'zstd: compressed on its own as one zstd frame; absent: stored as is.'}
+        packs:
+          type: array
+          description: Packs referenced by files[].pack.
+          items:
+            type: object
+            required: [sha256, size, url]
+            properties:
+              sha256: {type: string, pattern: '^[0-9a-f]{64}
+      type: object
+      description: Where the game keeps its saves (declared with the release, enables cloud saves).
+      required: [root]
+      properties:
+        root: {type: string, pattern: '^\{(appdata|localappdata|userprofile|documents|savedgames|install)\}(/[^/]+)*$', example: '{appdata}/MyGame'}
+        include: {type: array, maxItems: 32, items: {type: string}, description: Files or folders to back up (* is a wildcard); all files when empty}
+        exclude: {type: array, maxItems: 32, items: {type: string}}
+        upload: {type: string, enum: [game, exit], default: game, description: 'game: upload when the game asks the launcher (DJM_SAVE_API); exit: upload after every game exit'}
+    CloudSaveLimits:
+      type: object
+      required: [maxBytes, maxFiles, history, minIntervalSeconds, dailyUploads]
+      properties:
+        maxBytes: {type: integer, example: 33554432}
+        maxFiles: {type: integer, example: 2000}
+        history: {type: integer, example: 3, description: Backups kept per player and game}
+        minIntervalSeconds: {type: integer, example: 60}
+        dailyUploads: {type: integer, example: 60, description: Per Beijing-time calendar day}
+    BeijingTime:
+      type: string
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$'
+      example: '2026-12-07T20:31:05+08:00'
+    CloudSave:
+      type: object
+      required: [gameId, sha256, fingerprint, size, files, modifiedAt, uploadedAt, device]
+      properties:
+        gameId: {type: string}
+        sha256: {type: string, description: SHA-256 of the archive}
+        fingerprint: {type: string, description: 'SHA-256 of "<path>\t<sha256>\n" for every file, sorted by path bytes; depends only on paths and contents'}
+        size: {type: integer}
+        files: {type: integer}
+        modifiedAt: {$ref: '#/components/schemas/BeijingTime'}
+        uploadedAt: {$ref: '#/components/schemas/BeijingTime'}
+        device: {type: string}
+        label: {type: string, description: Save point name given by the game (may be empty)}
+        trigger: {type: string, enum: [game, exit, manual]}
+    LiveRoom:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, players, maxPlayers, status, joinable]
+      properties:
+        kind: {const: live}
+        roomId: {$ref: '#/components/schemas/RoomId'}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time, description: Time of the last report}
+        players: {type: integer}
+        maxPlayers: {type: integer}
+        status: {enum: [waiting, playing]}
+        joinable: {type: boolean}
+    Post:
+      type: object
+      required: [kind, roomId, gameId, title, note, createdAt, owner]
+      properties:
+        kind: {const: post}
+        roomId: {type: string}
+        gameId: {type: string}
+        title: {type: string}
+        note: {type: string}
+        createdAt: {type: string, format: date-time}
+        owner: {$ref: '#/components/schemas/Profile'}
+}
+              size: {type: integer, minimum: 1}
+              url: {type: string, description: Download URL (supports Range), absolute or relative to the server.}
+              fallback: {type: string, description: Platform URL of the same pack, see files[].fallback.}
     SaveSpec:
       type: object
       description: Where the game keeps its saves (declared with the release, enables cloud saves).

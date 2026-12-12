@@ -6,10 +6,21 @@
 // 数据目录 <dataDir>/dev/：
 //   developers.json   [{ name, verifier, maxGames, createdAt }]（只存密钥的 SHA-256）
 //   games/<id>.json   { id, owner, createdAt, catalog, release }
-//   blobs/<aa>/<sha>  文件内容
+//   blobs/<aa>/<sha>  文件内容（单独上传的文件，或合包）
 //   tmp/              上传中的文件
+//
+// 合包：发布工具把小文件逐个（可选 zstd 压缩）首尾相接写成「包」，包也按 SHA-256 存储；清单中这些文件带
+// pack/offset/length/encoding，启动器按包整段下载后拆开。旧版启动器仍按 /blobs/<文件 sha> 逐个下载，
+// 由服务端从包里取出（见 blobFile）。
+//
+// 开发者下载源（可选，release.download = { base, mode }）：文件放在开发者自己的服务器 / CDN 上，清单中的下载地址指向
+// 那里（files：base + 文件路径；packs：base + sha256，含合包），平台只保存清单。开发者同时把文件上传到平台时
+// （release.hosted），清单另给出平台地址作为 fallback。发布时服务端抽查开发者地址上的几个文件，哈希必须一致。
 const { createHash, randomBytes, timingSafeEqual } = require('node:crypto');
-const { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } = require('node:fs');
+const { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } = require('node:fs');
+const { readFile } = require('node:fs/promises');
+const { Readable } = require('node:stream');
+const { zstdDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { Transform } = require('node:stream');
@@ -31,6 +42,12 @@ const LIMITS = {
   freeDiskBytes: 2 * 1024 ** 3,
   maxGames: 50,
   blobGraceMs: 48 * 3600_000,
+  packBytes: 256 * 1024 ** 2,
+  // zstd 压缩的条目解压时整个放进内存，所以限制大小。
+  zstdEntryBytes: 16 * 1024 ** 2,
+  // 发布时抽查开发者下载源：最多抽这么多个文件，单个不超过这么大。
+  remoteSamples: 6,
+  remoteSampleBytes: 16 * 1024 ** 2,
 };
 const ID = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const SHA = /^[0-9a-f]{64}$/;
@@ -70,7 +87,35 @@ function imageType(path) {
   return null;
 }
 
-function createDevStore({ dataDir }) {
+// blobBase：下载中转（例如 https://us.pheobe.net:9443，缓存 /blobs/ 的反向代理），清单中的下载地址指向它；
+// 不设置时为相对地址（本服务）。
+// 开发者下载源中文件的地址。
+function externalUrl(download, file) {
+  if (download.mode === 'files') return download.base + file.path.split('/').map(encodeURIComponent).join('/');
+  return download.base + (file.pack ?? file.sha256);
+}
+
+function validateDownload(download) {
+  if (download === undefined || download === null) return null;
+  if (typeof download !== 'object' || Array.isArray(download)) throw fail(400, 'download 格式错误。');
+  const { base, mode = 'packs' } = download;
+  let url;
+  try { url = new URL(base); } catch { throw fail(400, 'download.base 必须是 http(s) 地址。'); }
+  if (!['https:', 'http:'].includes(url.protocol) || base.length > 512 || url.search || url.hash) throw fail(400, 'download.base 必须是 http(s) 地址（不带 ? 和 #）。');
+  if (!['files', 'packs'].includes(mode)) throw fail(400, 'download.mode 只能是 files 或 packs。');
+  return { base: base.endsWith('/') ? base : `${base}/`, mode };
+}
+
+// 下载开发者源上的一段内容（整个文件或 Range），带超时。
+async function fetchBytes(url, range) {
+  const response = await fetch(url, { headers: range ? { Range: `bytes=${range[0]}-${range[1]}` } : {}, signal: AbortSignal.timeout(30_000) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const data = Buffer.from(await response.arrayBuffer());
+  // 不支持 Range 的服务器返回整个文件。
+  return range && response.status === 200 ? data.subarray(range[0], range[1] + 1) : data;
+}
+
+function createDevStore({ dataDir, blobBase = '' }) {
   const root = join(dataDir, 'dev');
   const dirs = { games: join(root, 'games'), blobs: join(root, 'blobs'), tmp: join(root, 'tmp') };
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
@@ -200,25 +245,56 @@ function createDevStore({ dataDir }) {
     return list.filter((f) => !(f && SHA.test(f.sha256) && hasBlob(f.sha256, f.size))).map((f) => f?.sha256);
   }
 
-  // 当前被引用的文件（正在发布的版本 + 商店图片），只有这些可以公开下载。
-  function referenced() {
+  // 当前被引用的文件（正在发布的版本：单独的文件和合包 + 商店图片），只有这些可以公开下载；
+  // packed：合包里的文件 sha → 它在包中的位置，供旧版启动器逐个下载。
+  function index() {
     if (referencedCache) return referencedCache;
     const set = new Set();
+    const packed = new Map();
     for (const game of games.values()) {
-      for (const file of game.release?.files ?? []) set.add(file.sha256);
+      for (const file of game.release?.files ?? []) {
+        if (file.pack) {
+          set.add(file.pack);
+          packed.set(file.sha256, file);
+        } else {
+          set.add(file.sha256);
+        }
+      }
       for (const image of catalogImages(game.catalog)) set.add(image);
     }
-    referencedCache = set;
-    return set;
+    referencedCache = { set, packed };
+    return referencedCache;
   }
+  const referenced = () => index().set;
 
   function blobFile(sha) {
-    if (!SHA.test(sha) || !referenced().has(sha)) return null;
-    const path = blobPath(sha);
+    if (!SHA.test(sha)) return null;
+    if (referenced().has(sha)) {
+      const path = blobPath(sha);
+      try {
+        return { size: statSync(path).size, path, open: (start, end) => createReadStream(path, { start, end }) };
+      } catch {
+        return null;
+      }
+    }
+    const entry = index().packed.get(sha);
+    if (!entry || !hasBlob(entry.pack)) return null;
+    const path = blobPath(entry.pack);
+    if (!entry.encoding) {
+      return { size: entry.size, path, open: (start, end) => createReadStream(path, { start: entry.offset + start, end: entry.offset + end }) };
+    }
+    const data = zstdDecompressSync(readEntry(path, entry));
+    return { size: data.length, open: (start, end) => Readable.from([data.subarray(start, end + 1)]) };
+  }
+
+  function readEntry(path, entry) {
+    const fd = openSync(path, 'r');
     try {
-      return { size: statSync(path).size, path, open: (start, end) => createReadStream(path, { start, end }) };
-    } catch {
-      return null;
+      const buf = Buffer.alloc(entry.length);
+      readSync(fd, buf, 0, entry.length, entry.offset);
+      return buf;
+    } finally {
+      closeSync(fd);
     }
   }
 
@@ -335,7 +411,8 @@ function createDevStore({ dataDir }) {
 
   function validateRelease(input, current) {
     if (!input || typeof input !== 'object') throw fail(400, '版本信息需要 JSON 对象。');
-    const { version, exe, args = [], notes = [], files, saves } = input;
+    const { version, exe, args = [], notes = [], files, saves, packs = [] } = input;
+    const download = validateDownload(input.download);
     if (typeof version !== 'string' || !VERSION.test(version)) throw fail(400, 'version 格式应为 1.2.3。');
     if (current && compareVersions(version, current.version) <= 0) throw fail(409, `新版本号必须大于当前版本 ${current.version}。`);
     if (!safePath(exe)) throw fail(400, 'exe 必须是安装目录内的相对路径。');
@@ -358,27 +435,105 @@ function createDevStore({ dataDir }) {
       for (let i = 1; i < parts.length; i++) dirsUsed.add(parts.slice(0, i).join('/'));
       total += file.size;
     }
+    if (!Array.isArray(packs) || packs.length > LIMITS.releaseFiles) throw fail(400, 'packs 必须是数组。');
+    const packSizes = new Map();
+    for (const pack of packs) {
+      if (!pack || !SHA.test(pack.sha256) || !Number.isSafeInteger(pack.size) || pack.size <= 0 || pack.size > LIMITS.packBytes) throw fail(400, '合包信息无效。');
+      packSizes.set(pack.sha256, pack.size);
+    }
+    const usedPacks = new Set();
+    for (const file of files) {
+      if (file.pack === undefined) continue;
+      const packSize = packSizes.get(file.pack);
+      const { offset, length, encoding } = file;
+      if (packSize === undefined) throw fail(400, `文件 ${file.path} 引用的合包不在 packs 中。`);
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > packSize) throw fail(400, `文件 ${file.path} 在合包中的位置无效。`);
+      if (encoding === undefined ? length !== file.size : encoding !== 'zstd' || file.size > LIMITS.zstdEntryBytes) throw fail(400, `文件 ${file.path} 的压缩方式无效。`);
+      usedPacks.add(file.pack);
+    }
+    if (download?.mode === 'files' && usedPacks.size) throw fail(400, 'download.mode 为 files 时不能使用合包。');
     const clash = [...seen].find((path) => dirsUsed.has(path));
     if (clash) throw fail(400, `文件与目录同名：${clash}`);
     if (total > LIMITS.releaseBytes) throw fail(400, '游戏总大小不能超过 8 GB。');
     if (!seen.has(exe.toLowerCase())) throw fail(400, `文件列表中没有 ${exe}。`);
-    const missing = missingBlobs(files);
-    if (missing.length) throw fail(409, `还有 ${missing.length} 个文件没有上传。`);
+    const missing = missingBlobs([
+      ...files.filter((f) => f.pack === undefined),
+      ...[...usedPacks].map((sha256) => ({ sha256, size: packSizes.get(sha256) })),
+    ]);
+    // 有开发者下载源时文件可以不上传到平台；全部上传了则平台作为备用下载地址。
+    if (missing.length && !download) throw fail(409, `还有 ${missing.length} 个文件没有上传。`);
     return {
+      ...(download ? { download, hosted: missing.length === 0 } : {}),
+      packs: [...usedPacks].map((sha256) => ({ sha256, size: packSizes.get(sha256) })),
       version, exe: files.find((f) => f.path.toLowerCase() === exe.toLowerCase()).path, args, notes,
-      files: files.map(({ path, size, sha256 }) => ({ path, size, sha256 })),
+      files: files.map(({ path, size, sha256, pack, offset, length, encoding }) => (pack === undefined
+        ? { path, size, sha256 }
+        : { path, size, sha256, pack, offset, length, ...(encoding ? { encoding } : {}) })),
       // 云存档位置（可选），见 cloud-saves.cjs。
       ...(saves ? { saves: validateSaves(saves) } : {}),
       publishedAt: new Date().toISOString(),
     };
   }
 
-  function publish(developer, id, input) {
+  // 逐个解开合包里的条目，确认内容与清单的哈希一致，避免发布出玩家装不上的版本。
+  async function verifyPacks(files) {
+    const byPack = new Map();
+    for (const file of files) {
+      if (file.pack) byPack.set(file.pack, [...(byPack.get(file.pack) ?? []), file]);
+    }
+    for (const [sha, entries] of byPack) {
+      const data = await readFile(blobPath(sha));
+      const checked = new Set();
+      for (const file of entries) {
+        const key = `${file.offset}:${file.length}:${file.sha256}`;
+        if (checked.has(key)) continue;
+        checked.add(key);
+        let content = data.subarray(file.offset, file.offset + file.length);
+        if (file.encoding === 'zstd') {
+          try { content = zstdDecompressSync(content, { maxOutputLength: file.size + 1 }); } catch { content = null; }
+        }
+        if (!content || content.length !== file.size || createHash('sha256').update(content).digest('hex') !== file.sha256) {
+          throw fail(400, `合包中的 ${file.path} 与清单不一致，请重新发布。`);
+        }
+      }
+      await new Promise((done) => setImmediate(done));
+    }
+  }
+
+  // 抽查开发者下载源：启动程序和几个随机文件（合包则抽包中的条目），下载后哈希必须与清单一致。
+  async function verifyRemote(release) {
+    const { download, files } = release;
+    const small = files.filter((f) => f.size <= LIMITS.remoteSampleBytes && (f.pack ? f.length : f.size) <= LIMITS.remoteSampleBytes);
+    const exe = small.find((f) => f.path === release.exe);
+    const others = small.filter((f) => f !== exe).sort(() => Math.random() - 0.5);
+    const samples = [...(exe ? [exe] : []), ...others].slice(0, LIMITS.remoteSamples);
+    for (const file of samples) {
+      const url = externalUrl(download, file);
+      let content;
+      try {
+        content = file.pack ? await fetchBytes(url, [file.offset, file.offset + file.length - 1]) : await fetchBytes(url);
+        if (file.encoding === 'zstd') content = zstdDecompressSync(content, { maxOutputLength: file.size + 1 });
+      } catch (error) {
+        throw fail(400, `开发者下载源上取不到 ${file.path}（${url}：${error.message}），请先上传。`);
+      }
+      if (content.length !== file.size || createHash('sha256').update(content).digest('hex') !== file.sha256) {
+        throw fail(400, `开发者下载源上的 ${file.path} 与本次发布的文件不一致（${url}）。`);
+      }
+    }
+  }
+
+  async function publish(developer, id, input) {
     const game = ownGame(developer, id, { create: true });
     const release = validateRelease(input, game.release);
-    saveGame({ ...game, release, updatedAt: release.publishedAt });
+    if (!release.download || release.hosted) await verifyPacks(release.files);
+    if (release.download) await verifyRemote(release);
+    if (games.get(id)?.release?.version !== game.release?.version) throw fail(409, '同时有另一个发布在进行，请重试。');
+    saveGame({ ...(games.get(id) ?? game), release, updatedAt: release.publishedAt });
     collectGarbage();
-    return { gameId: id, version: release.version, files: release.files.length, listed: Boolean(game.catalog && !game.catalog.hidden), cloudSave: Boolean(release.saves) };
+    return {
+      gameId: id, version: release.version, files: release.files.length, listed: Boolean(game.catalog && !game.catalog.hidden), cloudSave: Boolean(release.saves),
+      ...(release.download ? { download: release.download.base, fallback: release.hosted } : {}),
+    };
   }
 
   function status(developer) {
@@ -387,18 +542,32 @@ function createDevStore({ dataDir }) {
       listed: Boolean(g.catalog && !g.catalog.hidden),
       version: g.release?.version ?? null,
       cloudSave: Boolean(g.release?.saves),
+      download: g.release?.download?.base ?? null,
       publishedAt: g.release?.publishedAt ?? null,
     }));
   }
 
-  // 启动器安装清单（spec/openapi.yaml 的 Manifest），文件从 /blobs/<sha256> 下载。
+  // 启动器安装清单（spec/openapi.yaml 的 Manifest）。每个文件都能从 /blobs/<sha256> 单独下载；
+  // 合包里的文件另有 pack/offset/length/encoding，新版启动器从 packs 中的地址按区间整段下载。
   function manifest(id) {
     const release = games.get(id)?.release;
     if (!release) return null;
+    const { download, hosted } = release;
+    const platform = (sha) => `${blobBase}/blobs/${sha}`;
+    // 有开发者下载源：主地址指向开发者，平台也有文件时平台地址作为 fallback。
+    const urls = (primary, sha) => (download ? { url: primary, ...(hosted ? { fallback: platform(sha) } : {}) } : { url: platform(sha) });
+    const sizes = new Map((release.packs ?? []).map((p) => [p.sha256, p.size]));
+    const packs = [...new Set(release.files.filter((f) => f.pack).map((f) => f.pack))].map((sha256) => ({
+      sha256,
+      size: sizes.get(sha256) ?? (hasBlob(sha256) ? statSync(blobPath(sha256)).size : 0),
+      ...urls(download && download.base + sha256, sha256),
+    }));
     return {
       gameId: id, version: release.version, exe: release.exe, args: release.args, notes: release.notes,
       ...(release.saves ? { saves: release.saves } : {}),
-      files: release.files.map((f) => ({ ...f, url: `/blobs/${f.sha256}` })),
+      // 合包里的文件：url 仍是单个文件的平台地址（旧版启动器逐个下载用），新版启动器按 packs 下载。
+      files: release.files.map((f) => ({ ...f, ...(f.pack ? { url: platform(f.sha256) } : urls(download && externalUrl(download, f), f.sha256)) })),
+      ...(packs.length ? { packs } : {}),
     };
   }
 

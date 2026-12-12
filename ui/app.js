@@ -254,6 +254,10 @@ function renderAction() {
   }
   const online = state.lobby.status.get(g.id)?.online;
   if (!note && online) note = `<p class="action-note"><span class="online-dot"></span>${number.format(online)} 人正在玩</p>`;
+  // 还没安装：可以直接用已有的游戏文件（别人发来的、装在其他位置的），只校验、补齐缺少的文件。
+  if (!note && g.status === 'released' && !s.installedVersion && !['downloading', 'verifying', 'paused'].includes(s.state)) {
+    note = `<p class="action-note"><button type="button" class="note-link" data-action="locate">已有游戏文件？选择文件夹</button></p>`;
+  }
   if (s.error) note = `<p class="action-note error">${esc(s.error)}</p>`;
   el.action.innerHTML = `${note}${panel}${button}${more}`;
 }
@@ -323,6 +327,7 @@ function openMenu(anchor) {
   const items = [
     ['repair', I.shield, '校验游戏文件', !installed || busy || state.running.has(g.id)],
     ['folder', I.folder, '打开游戏目录', !installed],
+    ['locate', I.folder, '使用已有游戏文件…', installed || busy || !released],
     ['check-updates', I.refresh, '检查更新', !released],
     ['lobby', I.users, '组队大厅', false],
     null,
@@ -957,6 +962,12 @@ const actions = {
     toast(updates ? `${updates} 个游戏有可用更新` : '所有游戏均为最新版本');
   },
   install: () => attempt(() => api.game.install(state.selected)),
+  locate: async () => {
+    closeMenu();
+    const gameId = state.selected;
+    const dir = await attempt(() => api.game.locate(gameId));
+    if (dir) toast(`正在校验「${game(gameId).name}」的文件：${dir}`);
+  },
   pause: () => attempt(() => api.game.pause(state.selected)),
   repair: async () => {
     closeModal();
