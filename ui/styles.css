@@ -585,3 +585,6 @@ body.picking .action-area { opacity: 0; pointer-events: none; }
 .banner-copy span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .nav-item { flex: none; }
 body.picking .quick-links, body.picking .action-area { visibility: hidden; }
+
+/* 网络检测（规则在 skins.css） */
+:root { --net-ok: #6fd88f; --net-warn: #ffcf7a; --net-fail: #ff7a7a; }

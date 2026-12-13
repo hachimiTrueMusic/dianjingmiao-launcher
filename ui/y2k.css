@@ -256,3 +256,6 @@ body[data-skin=y2k] #game-state:not(:empty) { position:absolute; z-index:3; left
 .switch span { background:#9991a3; }
 .menu button:hover:not(:disabled) { background:#ffcce9; }
 .toast { background:#251630f5; }
+
+/* 网络检测（浅色背景） */
+:root { --net-ok: #1f7a3a; --net-warn: #925500; --net-fail: #b12624; }

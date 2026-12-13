@@ -84,3 +84,16 @@ body[data-skin="classic"] :is(.tools, .caption, .launch-shell) { display: conten
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+
+/* 网络检测：颜色变量由各皮肤定义 */
+.net-summary { margin: 18px 0 10px; padding: 12px 14px; border-radius: 10px; font-weight: 600; background: var(--card); border-left: 4px solid var(--net-ok); }
+.net-summary.warn { border-left-color: var(--net-warn); }
+.net-summary.fail { border-left-color: var(--net-fail); }
+.net-hints { margin: 0 0 12px; padding-left: 20px; font-size: 13px; line-height: 1.7; color: var(--text-2); }
+.net-items .row-label small { word-break: break-all; }
+.net-mark { flex: none; font-size: 12.5px; font-weight: 600; }
+.net-mark.ok { color: var(--net-ok); }
+.net-mark.warn { color: var(--net-warn); }
+.net-mark.fail { color: var(--net-fail); }
+

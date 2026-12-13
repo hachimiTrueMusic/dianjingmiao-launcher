@@ -40,7 +40,7 @@ const state = {
   // 云存档设置页的数据：{ loading, games: [{ gameId, local, cloud, error }], online }
   saves: { loading: false, games: [], online: true, busy: null, confirmDelete: null },
   // 启动器自更新：phase = idle | available | downloading | installing
-  update: { info: null, phase: 'idle', open: false, downloaded: 0, total: null, error: '' },
+  update: { info: null, phase: 'idle', open: false, shownVersion: null, downloaded: 0, total: null, error: '' },
 };
 
 const NEWS_TABS = ['活动', '公告', '资讯'];
@@ -637,7 +637,7 @@ const toggle = (key, label, badge = '', hint = '') => `
     <label class="switch"><input type="checkbox" data-setting="${key}" ${state.settings[key] ? 'checked' : ''} aria-label="${label}"><span></span></label></div>`;
 
 function settingsModal(m) {
-  const tabs = { 通用: I.gear, 皮肤: I.palette, 下载: I.download, 云存档: I.cloud, 通知: I.bell, 工具: I.shield, 关于: I.info };
+  const tabs = { 通用: I.gear, 皮肤: I.palette, 下载: I.download, 云存档: I.cloud, 通知: I.bell, 网络: I.wifi, 工具: I.shield, 关于: I.info };
   const tab = Object.hasOwn(tabs, m.tab) ? m.tab : '通用';
   let body = '';
   if (tab === '通用') {
@@ -686,6 +686,8 @@ function settingsModal(m) {
             <label class="switch"><input type="checkbox" data-notify-online="${g.id}" ${state.settings.notifyOnline?.includes(g.id) ? 'checked' : ''} aria-label="有玩家开始玩「${esc(g.name)}」时通知我"><span></span></label></div>`).join('')}
       </div>
       <p class="group-hint">同一个游戏 10 分钟内最多提醒一次，你自己在玩时不提醒。启动器需要在后台运行（通用设置里关闭时选择最小化到托盘）。</p>`;
+  } else if (tab === '网络') {
+    body = networkSettings();
   } else if (tab === '工具') {
     body = `
       <p class="group-label">游戏</p>
@@ -715,6 +717,50 @@ function settingsModal(m) {
         ${Object.entries(tabs).map(([name, icon]) => `<button type="button" class="nav-item ${name === tab ? 'active' : ''}" data-settings-tab="${name}">${icon}${name}</button>`).join('')}</nav>
       <div class="modal-body"><h3 class="modal-title">${tab}</h3>${body}</div>`,
   };
+}
+
+// ---------- 网络 ----------
+// 启动器自动选择线路（系统代理、PAC、环境变量、直连）并在失败时切换，这里只做一键检测。
+function networkSettings() {
+  const n = state.netCheck;
+  const mark = { ok: '正常', warn: '注意', fail: '失败' };
+  let result = '';
+  if (n?.running) result = '<p class="group-hint">正在检测，大约需要 10–30 秒…</p>';
+  else if (n?.error) result = `<p class="group-hint warn">${esc(n.error)}</p>`;
+  else if (n?.result) {
+    const r = n.result;
+    result = `
+      <div class="net-summary ${r.ok ? 'ok' : r.connected ? 'warn' : 'fail'}">${esc(r.summary)}</div>
+      ${r.hints.length ? `<ul class="net-hints">${r.hints.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>` : ''}
+      <div class="group net-items">${r.items.map((i) => `
+        <div class="row"><span class="row-label"><span>${esc(i.name)}<small>${esc(i.detail)}</small></span></span>
+          <span class="net-mark ${i.status}">${mark[i.status] ?? ''}</span></div>`).join('')}</div>
+      <div class="form-actions" style="justify-content:flex-start;margin-top:14px">
+        <button type="button" class="btn" data-action="net-copy">${I.copy}复制报告</button></div>`;
+  }
+  return `
+    <p class="group-label">网络线路</p>
+    <div class="group"><div class="row row-stack">
+      <span class="row-label"><span>自动选择<small>启动器会自动使用系统代理、自动代理脚本（PAC）或代理环境变量；代理软件没在运行或连不上时改为直连，域名解析异常时改用加密 DNS。无需手动设置。</small></span></span>
+    </div></div>
+    <p class="group-label">网络检测</p>
+    <div class="group"><div class="row"><span>连不上、下载慢或登录失败时，检测一下原因</span>
+      <button type="button" class="btn primary" data-action="net-check" ${n?.running ? 'disabled' : ''}>${n?.running ? '检测中…' : n?.result ? '重新检测' : '开始检测'}</button></div></div>
+    ${result}
+    <p class="group-hint">仍然无法解决时，点「复制报告」发给开发者。</p>`;
+}
+
+async function runNetCheck() {
+  if (state.netCheck?.running) return;
+  state.netCheck = { running: true };
+  if (state.modal?.type !== 'settings' || state.modal.tab !== '网络') openModal({ type: 'settings', tab: '网络' });
+  else renderModal();
+  try {
+    state.netCheck = { result: await api.netCheck() };
+  } catch (error) {
+    state.netCheck = { error: error.message || '检测失败，请重试。' };
+  }
+  if (state.modal?.type === 'settings' && state.modal.tab === '网络') { state.modal.keepScroll = true; renderModal(); }
 }
 
 // ---------- 云存档（进阶功能） ----------
@@ -980,7 +1026,8 @@ function accountModal(m) {
             <button type="submit" class="btn primary">保存</button></div></label>
         <p class="form-error" role="alert" hidden></p>
       </form>` : `<p class="modal-sub">${status === 'rejected' ? '服务器未接受本机口令。' : '暂时无法获取账号资料。'}本机口令已保留，可先备份再重试。</p>
-        <button class="btn primary block" style="margin-bottom:18px" data-action="retry-account">重新连接</button>`}
+        <button class="btn primary block" style="margin-bottom:10px" data-action="retry-account">重新连接</button>
+        <button class="btn block" style="margin-bottom:18px" data-action="net-check">${I.wifi}检测网络</button>`}
       <div class="group" style="margin-bottom:22px">
         ${state.me ? `<div class="row"><span>玩家 ID</span><span class="mono">${esc(state.me.playerId)}</span></div>` : ''}
         <div class="row row-stack"><span class="row-label"><span>登录口令<small>在其他电脑上输入口令即可登录同一账号，请妥善保管</small></span></span>
@@ -1207,9 +1254,19 @@ function renderUpdate() {
   }
 }
 
+// 启动器更新检查：启动 4 秒后、之后每小时一次；窗口重新获得焦点（含从托盘打开）且距上次超过 10 分钟时也检查。
+// 同一个版本只自动弹出一次；发现时正在下载或玩游戏则不弹，等下次检查（空闲时）再弹。
+const LAUNCHER_CHECK_EVERY = 60 * 60 * 1000;
+const LAUNCHER_CHECK_ON_FOCUS = 10 * 60 * 1000;
+let launcherCheckedAt = 0;
+function autoCheckLauncher(minGap) {
+  if (Date.now() - launcherCheckedAt >= minGap) checkLauncherUpdate();
+}
+
 async function checkLauncherUpdate({ manual = false } = {}) {
   const u = state.update;
   if (u.phase === 'downloading' || u.phase === 'installing') return;
+  launcherCheckedAt = Date.now();
   if (manual) toast('正在检查启动器更新…');
   let info;
   try {
@@ -1223,11 +1280,13 @@ async function checkLauncherUpdate({ manual = false } = {}) {
     if (manual) toast('启动器已是最新版本');
     return;
   }
-  const isNew = u.info?.version !== info.version;
   u.info = info;
   u.phase = 'available';
   u.error = '';
-  if (manual || (isNew && !launcherBusy())) u.open = true;
+  if (manual || (u.shownVersion !== info.version && !launcherBusy())) {
+    u.open = true;
+    u.shownVersion = info.version;
+  }
   if (state.modal?.type === 'settings' && state.modal.tab === '关于') { state.modal.keepScroll = true; renderModal(); }
   renderUpdate();
 }
@@ -1257,6 +1316,8 @@ const actions = {
   settings: () => openModal({ type: 'settings', tab: '通用' }),
   'settings-download': () => openModal({ type: 'settings', tab: '下载' }),
   'settings-saves': () => { openModal({ type: 'settings', tab: '云存档' }); loadSaves(); },
+  'net-check': runNetCheck,
+  'net-copy': () => { if (state.netCheck?.result) copy(state.netCheck.result.report); },
   'save-backups': () => attempt(() => api.cloudSave.openBackups()),
   'save-confirm': () => {
     const m = state.modal;
@@ -1645,6 +1706,8 @@ fitToWindow();
   refreshLobby();
   // 启动几秒后在后台检查启动器更新。
   setTimeout(() => checkLauncherUpdate(), 4000);
+  setInterval(() => autoCheckLauncher(LAUNCHER_CHECK_EVERY - 60_000), LAUNCHER_CHECK_EVERY);
+  window.addEventListener('focus', () => autoCheckLauncher(LAUNCHER_CHECK_ON_FOCUS));
   await restoreAccount(info.firstRun === true && !info.signedIn);
   if (info.pendingLink) openLink(info.pendingLink);
 })();

@@ -4,6 +4,9 @@ mod catalog;
 mod cloud_save;
 mod installer;
 mod launcher_update;
+mod net;
+mod netcheck;
+use net::SendExt;
 mod save_api;
 mod settings;
 
@@ -1019,7 +1022,7 @@ async fn request_json(http: &reqwest::Client, server: &str, method: &str, path: 
     if let Some(body) = body {
         request = request.json(&body);
     }
-    let response = request.send().await.map_err(|_| CmdError { message: "无法连接启动器服务。".into(), status: Some(0) })?;
+    let response = request.send_smart().await.map_err(|_| CmdError { message: "无法连接启动器服务。".into(), status: Some(0) })?;
     let status = response.status();
     let data: Value = if status == reqwest::StatusCode::NO_CONTENT { Value::Null } else { response.json().await.unwrap_or(Value::Null) };
     if !status.is_success() {
@@ -1038,11 +1041,17 @@ async fn check_account() -> i32 {
     if config.server.url != "https://djm.pheobe.net:9443" { return 10; }
     let Ok(secret) = load_secret() else { return 11 };
     if secret.is_empty() { return 12; }
-    let Ok(http) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return 13 };
+    let Ok(http) = net::client_builder().redirect(reqwest::redirect::Policy::none()).build() else { return 13 };
     match request_json(&http, &config.server.url, "GET", "/v1/me", None, secret).await {
         Ok(_) => 0,
         Err(error) => error.status.filter(|code| *code != 0).map(i32::from).unwrap_or(13),
     }
+}
+
+#[tauri::command]
+async fn net_check(state: State<'_, AppState>) -> CmdResult<Value> {
+    let secret = state.secret.lock().unwrap().clone();
+    Ok(netcheck::run(&state.config.server.url, secret).await)
 }
 
 #[tauri::command]
@@ -1150,6 +1159,9 @@ fn debug_log(message: String) {
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let config = AppConfig::load()?;
+    if let Some(host) = url::Url::parse(&config.server.url).ok().and_then(|u| u.host_str().map(String::from)) {
+        net::init(&[&host]);
+    }
     let data_dir = match std::env::var_os("DJM_DATA_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => app.path().app_data_dir()?,
@@ -1197,7 +1209,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         notified: Mutex::new(HashSet::new()),
         online_seen: Mutex::new(HashMap::new()),
         quitting: AtomicBool::new(false),
-        http: reqwest::Client::new(),
+        http: net::client(),
         launcher_update: LauncherUpdate::default(),
         last_refresh: Mutex::new(None),
         save_records,
@@ -1303,6 +1315,20 @@ pub fn run() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-account")) {
         std::process::exit(tauri::async_runtime::block_on(check_account()));
     }
+    // 命令行网络检测：把报告打印到标准输出（可重定向到文件），不打开窗口。
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--net-check")) {
+        let code = tauri::async_runtime::block_on(async {
+            let Ok(config) = AppConfig::load() else { return 10 };
+            let secret = load_secret().unwrap_or_default();
+            if let Some(host) = url::Url::parse(&config.server.url).ok().and_then(|u| u.host_str().map(String::from)) {
+                net::init(&[&host]);
+            }
+            let result = netcheck::run(&config.server.url, secret).await;
+            println!("{}", result["report"].as_str().unwrap_or_default());
+            if result["connected"] == true { 0 } else { 1 }
+        });
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         // 单实例：第二个实例把参数交给已运行的实例后退出。
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -1362,6 +1388,7 @@ pub fn run() {
             cloud_save_open_folder,
             cloud_save_open_backups,
             debug_log,
+            net_check,
         ])
         .build(tauri::generate_context!())
         .expect("电警喵启动器无法启动")

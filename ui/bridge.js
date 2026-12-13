@@ -42,6 +42,8 @@
       locate: (gameId) => call('game_locate', { gameId }),
       checkUpdates: () => call('game_check_updates'),
     },
+    // 网络检测：{ ok, connected, summary, items: [{ name, status: ok|warn|fail, detail }], hints, report }。
+    netCheck: () => call('net_check'),
     lobby: (method, path, body) => call('lobby', { method, path, body: body ?? null }),
     account: {
       create: () => call('account_create'),

@@ -571,9 +571,16 @@ function createDevStore({ dataDir, blobBase = '' }) {
     };
   }
 
+  // 各游戏的最新版本（含隐藏的游戏，已安装的玩家仍能更新）：启动器定时检查用，比逐个拉清单小得多。
+  function versions() {
+    const out = {};
+    for (const [id, g] of games) if (g.release) out[id] = g.release.version;
+    return out;
+  }
+
   return {
     addDeveloper, removeDeveloper, authenticate, canServe, grant, putBlob, missingBlobs, blobFile, assetFile, putCatalog, publish,
-    status, manifest, catalogEntries, collectGarbage, has: (id) => games.has(id),
+    status, manifest, versions, catalogEntries, collectGarbage, has: (id) => games.has(id),
     savesOf: (id) => games.get(id)?.release?.saves ?? null,
   };
 }

@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "dianjingmiao-launcher"
-version = "1.0.12"
+version = "1.0.14"
 dependencies = [
  "futures-util",
  "hex",
@@ -795,6 +795,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

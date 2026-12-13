@@ -5,6 +5,8 @@
 //! 经自定义协议 djm-asset 交给界面（界面 CSP 只允许本地与该协议的图片）。
 //! 目录内容来自第三方开发者，这里只保留界面用到的字段并逐项校验，界面另外对文本做 HTML 转义。
 
+use crate::net::SendExt;
+
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -128,7 +130,7 @@ pub async fn refresh(http: &reqwest::Client, server: &str, data_dir: &Path, curr
     let response = http
         .get(format!("{server}/v1/catalog"))
         .timeout(Duration::from_secs(10))
-        .send()
+        .send_smart()
         .await
         .map_err(|e| e.to_string())?;
     if !response.status().is_success() {
@@ -154,7 +156,7 @@ pub async fn refresh(http: &reqwest::Client, server: &str, data_dir: &Path, curr
         let bytes = http
             .get(format!("{server}/assets/{name}"))
             .timeout(Duration::from_secs(60))
-            .send()
+            .send_smart()
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| e.to_string())?

@@ -1,6 +1,8 @@
 //! 游戏安装管理：下载（断点续传、限速、逐文件 SHA-256 校验）、增量更新、校验修复、卸载。
 //! 不依赖 Tauri，便于测试。
 
+use crate::net::SendExt;
+
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -291,8 +293,7 @@ impl<E: std::fmt::Display> From<E> for Failure {
 }
 
 fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+    crate::net::client_builder()
         .http2_adaptive_window(true)
         .build()
         .expect("http client")
@@ -483,7 +484,7 @@ impl GameManager {
 
     async fn fetch_manifest(&self, game_id: &str) -> Result<Manifest, String> {
         let url = format!("{}/v1/games/{}/package", (self.opts.server_url)(), game_id);
-        let response = self.http.get(url).send().await.map_err(|_| "无法连接启动器服务。".to_string())?;
+        let response = self.http.get(url).send_smart().await.map_err(|_| "无法连接启动器服务。".to_string())?;
         let ok = response.status().is_success();
         let body: serde_json::Value = response.json().await.map_err(|_| "安装包信息格式错误。".to_string())?;
         if !ok {
@@ -499,13 +500,41 @@ impl GameManager {
         Ok(manifest)
     }
 
+    /// 各游戏的最新版本：GET /v1/games/versions（一次请求、几百字节）。
+    /// 服务端没有这个接口（404，旧版服务端）时返回 Ok(None)；连不上返回 Err。
+    async fn fetch_versions(&self) -> Result<Option<HashMap<String, String>>, ()> {
+        let url = format!("{}/v1/games/versions", (self.opts.server_url)());
+        let response = self.http.get(url).timeout(Duration::from_secs(10)).send_smart().await.map_err(|_| ())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(());
+        }
+        let body: serde_json::Value = response.json().await.map_err(|_| ())?;
+        let map = body["games"].as_object().ok_or(())?;
+        Ok(Some(map.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()))
+    }
+
     /// 获取各游戏的最新版本（已安装的据此提示更新）；离线时保留现有状态。
     pub async fn check_updates(&self) {
         let ids: Vec<String> = self.games.lock().unwrap().iter().filter(|g| g.released && !self.is_busy(&g.id)).map(|g| g.id.clone()).collect();
-        for id in ids {
-            if let Ok(manifest) = self.fetch_manifest(&id).await {
-                self.update_state(&id, |s| s.latest_version = Some(manifest.version));
+        match self.fetch_versions().await {
+            Ok(Some(versions)) => {
+                for id in ids {
+                    if let Some(version) = versions.get(&id) {
+                        self.update_state(&id, |s| s.latest_version = Some(version.clone()));
+                    }
+                }
             }
+            Ok(None) => {
+                for id in ids {
+                    if let Ok(manifest) = self.fetch_manifest(&id).await {
+                        self.update_state(&id, |s| s.latest_version = Some(manifest.version));
+                    }
+                }
+            }
+            Err(()) => {}
         }
     }
 
@@ -745,7 +774,7 @@ impl GameManager {
             let response = http
                 .get(url)
                 .header("Range", format!("bytes={start}-{}", run.end - 1))
-                .send()
+                .send_smart()
                 .await
                 .map_err(|_| Failure::Failed("下载连接中断。".into()))?;
             match response.status().as_u16() {
@@ -829,7 +858,7 @@ impl GameManager {
                 if offset > 0 {
                     request = request.header("Range", format!("bytes={offset}-"));
                 }
-                let response = request.send().await.map_err(|_| Failure::Failed("下载连接中断。".into()))?;
+                let response = request.send_smart().await.map_err(|_| Failure::Failed("下载连接中断。".into()))?;
                 if !response.status().is_success() {
                     return Err(Failure::Failed(format!("下载失败（{}）。", response.status().as_u16())));
                 }

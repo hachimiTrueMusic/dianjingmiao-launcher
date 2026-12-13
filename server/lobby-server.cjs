@@ -242,6 +242,11 @@ function handleRequests(lobby, { packageRate = 0, launcherUpdates = null, dev, l
         return;
       }
 
+      if (path === '/v1/games/versions' && req.method === 'GET') {
+        respond(res, 200, { games: dev.versions() });
+        return;
+      }
+
       const manifestMatch = /^\/v1\/games\/([^/]+)\/package$/.exec(path);
       if (manifestMatch && req.method === 'GET') {
         const manifest = dev.manifest(decodeURIComponent(manifestMatch[1]));

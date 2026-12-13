@@ -56,6 +56,7 @@ impl LauncherUpdate {
             .endpoints(vec![endpoint(server_url)?])
             .map_err(describe)?
             .timeout(Duration::from_secs(15))
+            .configure_client(crate::net::configure)
             .build()
             .map_err(describe)?;
         let update = updater.check().await.map_err(describe)?;

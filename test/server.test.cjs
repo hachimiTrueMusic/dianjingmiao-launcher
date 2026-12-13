@@ -367,6 +367,7 @@ test('开发者发布：上传文件、商店条目、版本校验，启动器�
 
   const manifest = (await json(await call(server, '/v1/games/my-game/package'))).body;
   assert.equal(manifest.version, '1.0.0');
+  assert.deepEqual((await json(await call(server, '/v1/games/versions'))).body, { games: { 'my-game': '1.0.0' } });
   assert.deepEqual(manifest.args, ['--launcher']);
   const big = manifest.files.find((f) => f.path === 'data/大.pak');
   assert.equal(big.url, `/blobs/${sha256(pak)}`);
@@ -378,6 +379,7 @@ test('开发者发布：上传文件、商店条目、版本校验，启动器�
   await dev('PUT', '/v1/dev/games/my-game/catalog', { name: '我的游戏', artwork: sha256(art), hidden: true });
   assert.deepEqual((await json(await call(server, '/v1/catalog'))).body, []);
   assert.equal((await call(server, '/v1/games/my-game/package')).status, 200);
+  assert.deepEqual((await json(await call(server, '/v1/games/versions'))).body.games, { 'my-game': '1.0.0' });
 });
 
 test('开发者发布工具：store + release + status', async (t) => {

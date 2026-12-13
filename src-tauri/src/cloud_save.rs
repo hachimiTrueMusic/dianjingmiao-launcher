@@ -7,6 +7,8 @@
 //!
 //! 所有时间以北京时间（UTC+8）记录。格式与接口见 docs/开发者接入文档.md「六」与 server/cloud-saves.cjs。
 
+use crate::net::SendExt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -548,7 +550,7 @@ impl Api<'_> {
 
     /// 云端当前存档（没有时为 Null）。
     pub async fn current(&self, game_id: &str) -> Result<Value, String> {
-        let response = self.request(reqwest::Method::GET, &Self::game_path(game_id), Duration::from_secs(8)).send().await.map_err(|_| offline())?;
+        let response = self.request(reqwest::Method::GET, &Self::game_path(game_id), Duration::from_secs(8)).send_smart().await.map_err(|_| offline())?;
         if !response.status().is_success() {
             return Err(error_message(response).await);
         }
@@ -558,7 +560,7 @@ impl Api<'_> {
 
     /// 玩家所有游戏的云存档：游戏 ID → 当前存档。
     pub async fn list(&self) -> Result<HashMap<String, Value>, String> {
-        let response = self.request(reqwest::Method::GET, "/v1/me/saves", Duration::from_secs(8)).send().await.map_err(|_| offline())?;
+        let response = self.request(reqwest::Method::GET, "/v1/me/saves", Duration::from_secs(8)).send_smart().await.map_err(|_| offline())?;
         if !response.status().is_success() {
             return Err(error_message(response).await);
         }
@@ -569,7 +571,7 @@ impl Api<'_> {
 
     pub async fn download(&self, game_id: &str) -> Result<Vec<u8>, String> {
         let path = format!("{}/data", Self::game_path(game_id));
-        let response = self.request(reqwest::Method::GET, &path, Duration::from_secs(120)).send().await.map_err(|_| offline())?;
+        let response = self.request(reqwest::Method::GET, &path, Duration::from_secs(120)).send_smart().await.map_err(|_| offline())?;
         if !response.status().is_success() {
             return Err(error_message(response).await);
         }
@@ -595,7 +597,7 @@ impl Api<'_> {
             .bearer_auth(self.secret)
             .timeout(Duration::from_secs(120))
             .body(archive)
-            .send()
+            .send_smart()
             .await
             .map_err(|_| UploadError::Failed(offline()))?;
         if response.status() == reqwest::StatusCode::CONFLICT {
@@ -618,7 +620,7 @@ impl Api<'_> {
     }
 
     pub async fn delete(&self, game_id: &str) -> Result<(), String> {
-        let response = self.request(reqwest::Method::DELETE, &Self::game_path(game_id), Duration::from_secs(8)).send().await.map_err(|_| offline())?;
+        let response = self.request(reqwest::Method::DELETE, &Self::game_path(game_id), Duration::from_secs(8)).send_smart().await.map_err(|_| offline())?;
         if !response.status().is_success() {
             return Err(error_message(response).await);
         }

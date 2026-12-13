@@ -1,11 +1,11 @@
 {
-  "version": "1.0.12",
-  "notes": "修复网络异常时误显示为未登录的问题。账号连接失败时保留本机口令，可在账号页备份口令并重新连接。退出登录前增加备份提醒。aero 和 y2k 左上角统一使用电警喵应用图标。",
-  "pub_date": "2026-12-13T04:14:23Z",
+  "version": "1.0.14",
+  "notes": "检查游戏更新时流量更少、开始游戏前的检查更快。启动器会定时检查自身更新，常驻托盘时也能及时收到新版本提示。",
+  "pub_date": "2026-12-13T14:34:17Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "DJMLauncher_1.0.12_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlNVMENTMHRJNFpXbWZjZWZ0WURFbEtabnpGRTl5NkhEY1E0OU1vYlg4ZzhGR1luUWRHbHBUN3lFVldjSTVZNi9LdU9DUmIwVVVYTUhza1ByWjRFWEFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTM1MjYzCWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjEyCllkZzhFSUNYaVA0RTFBK09YQWVud3IxalhOTEZkejIxem9ONTdUazlEdm1iakpRUGtOa1V5akFwV1VLNTJIMGI4dmlvMnE5RHhVY1drUVk1MnZvUURBPT0K"
+      "url": "DJMLauncher_1.0.14_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlkvNUErdWovdnhDT0RvMktSNlkzK1BNa0cwQ1d4V3RpSDI5NVU4Nk5oMGM4YWlKb3RxYTlCMlhPdmhadHpWYmF0TFpDZFFZZC9XdVlVYnBmUkVscVFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTcyNDU3CWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xNF94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjE0CnpVRmpydWg2RVczM1NybUdWK3o0OGN5WHl5S1dWNUhNZnB4N0Y5U202eXAzVkJrM3F3dk0wcG44MjBXV2k1YTNxRHVQWjd0K3g4K1FBN25KSjNXaEFnPT0K"
     }
   }
 }
