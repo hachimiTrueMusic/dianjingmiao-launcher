@@ -40,6 +40,7 @@ struct AppState {
     settings: Mutex<Settings>,
     games: Arc<GameManager>,
     secret: Mutex<String>,
+    first_run: bool,
     running: Mutex<HashSet<String>>,
     pending_link: Mutex<Option<Value>>,
     tray: Mutex<Option<TrayIcon>>,
@@ -117,20 +118,27 @@ type CmdResult<T> = Result<T, CmdError>;
 
 // ---------- 登录口令：Windows 凭据管理器 ----------
 
-fn keyring_entry() -> Option<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()
+fn keyring_entry() -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
 }
 
-fn load_secret() -> String {
-    keyring_entry().and_then(|entry| entry.get_password().ok()).unwrap_or_default()
+fn load_secret() -> CmdResult<String> {
+    match keyring_entry().and_then(|entry| entry.get_password()) {
+        Ok(secret) if !secret.is_empty() => Ok(secret),
+        Err(keyring::Error::NoEntry) => Ok(String::new()),
+        _ => Err("暂时无法读取 Windows 中的登录口令，请重试。".into()),
+    }
+}
+
+// 在加载目录、启动下载器之前判断。旧版用户即使没有保存过设置，也可能已有游戏或缓存。
+fn fresh_profile(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// 凭据存储不可用时只保留在内存中，不写明文文件。
-fn store_secret(state: &AppState, secret: &str) {
+fn store_secret(state: &AppState, secret: &str) -> bool {
     *state.secret.lock().unwrap() = secret.to_string();
-    if let Some(entry) = keyring_entry() {
-        let _ = if secret.is_empty() { entry.delete_credential() } else { entry.set_password(secret) };
-    }
+    keyring_entry().and_then(|entry| entry.set_password(secret)).is_ok()
 }
 
 // ---------- 深度链接：--game=<id>、dianjingmiao://game/<id>、dianjingmiao://join/<id>/<房间>、dianjingmiao://lobby ----------
@@ -798,6 +806,7 @@ fn get_state(app: AppHandle, state: State<'_, AppState>) -> Value {
         "running": running,
         "server": state.config.server.url,
         "signedIn": !state.secret.lock().unwrap().is_empty(),
+        "firstRun": state.first_run,
         "pendingLink": state.pending_link.lock().unwrap().take(),
     })
 }
@@ -984,6 +993,11 @@ async fn game_launch(app: AppHandle, state: State<'_, AppState>, game_id: String
 
 /// 组队大厅代理：附加登录口令，界面只能访问 /v1/ 下的接口。
 async fn lobby_request(state: &AppState, method: &str, path: &str, body: Option<Value>, secret: Option<String>) -> CmdResult<Value> {
+    let secret = secret.unwrap_or_else(|| state.secret.lock().unwrap().clone());
+    request_json(&state.http, &state.config.server.url, method, path, body, secret).await
+}
+
+async fn request_json(http: &reqwest::Client, server: &str, method: &str, path: &str, body: Option<Value>, secret: String) -> CmdResult<Value> {
     let method = match method {
         "GET" => reqwest::Method::GET,
         "POST" => reqwest::Method::POST,
@@ -995,10 +1009,8 @@ async fn lobby_request(state: &AppState, method: &str, path: &str, body: Option<
     if !valid {
         return Err("无效的请求。".into());
     }
-    let secret = secret.unwrap_or_else(|| state.secret.lock().unwrap().clone());
-    let mut request = state
-        .http
-        .request(method, format!("{}{}", state.config.server.url, path))
+    let mut request = http
+        .request(method, format!("{server}{path}"))
         .header("X-DJM-Launcher", env!("CARGO_PKG_VERSION"))
         .timeout(Duration::from_secs(8));
     if !secret.is_empty() {
@@ -1014,7 +1026,23 @@ async fn lobby_request(state: &AppState, method: &str, path: &str, body: Option<
         let message = data.get("message").and_then(Value::as_str).unwrap_or("请求失败。").to_string();
         return Err(CmdError { message, status: Some(status.as_u16()) });
     }
+    if path == "/v1/me" && (!data["playerId"].is_string() || !data["nickname"].is_string()) {
+        return Err(CmdError { message: "暂时无法获取账号资料。".into(), status: Some(502) });
+    }
     Ok(data)
+}
+
+// 只读自检，沿用启动器的账号接口。只通过退出码报告状态，不写文件、不启动第二个窗口。
+async fn check_account() -> i32 {
+    let Ok(config) = AppConfig::load() else { return 10 };
+    if config.server.url != "https://djm.pheobe.net:9443" { return 10; }
+    let Ok(secret) = load_secret() else { return 11 };
+    if secret.is_empty() { return 12; }
+    let Ok(http) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() else { return 13 };
+    match request_json(&http, &config.server.url, "GET", "/v1/me", None, secret).await {
+        Ok(_) => 0,
+        Err(error) => error.status.filter(|code| *code != 0).map(i32::from).unwrap_or(13),
+    }
 }
 
 #[tauri::command]
@@ -1024,11 +1052,15 @@ async fn lobby(state: State<'_, AppState>, method: String, path: String, body: O
 
 #[tauri::command]
 async fn account_create(state: State<'_, AppState>) -> CmdResult<Value> {
+    if !state.secret.lock().unwrap().is_empty() || !load_secret()?.is_empty() {
+        return Err("本机已有登录口令，请先检查已有账号。".into());
+    }
     let mut created = lobby_request(&state, "POST", "/v1/accounts", None, Some(String::new())).await?;
     let secret = created.get("loginSecret").and_then(Value::as_str).ok_or("服务返回的账号信息无效。")?.to_string();
-    store_secret(&state, &secret);
+    let saved = store_secret(&state, &secret);
     if let Some(fields) = created.as_object_mut() {
         fields.remove("loginSecret");
+        fields.insert("saved".into(), json!(saved));
     }
     Ok(created)
 }
@@ -1036,23 +1068,24 @@ async fn account_create(state: State<'_, AppState>) -> CmdResult<Value> {
 #[tauri::command]
 async fn account_login(state: State<'_, AppState>, secret: String) -> CmdResult<Value> {
     let secret = secret.trim().to_string();
-    let me = lobby_request(&state, "GET", "/v1/me", None, Some(secret.clone())).await?;
-    store_secret(&state, &secret);
+    let mut me = lobby_request(&state, "GET", "/v1/me", None, Some(secret.clone())).await?;
+    me["saved"] = json!(store_secret(&state, &secret));
     Ok(me)
 }
 
 #[tauri::command]
 async fn account_me(state: State<'_, AppState>) -> CmdResult<Value> {
-    if state.secret.lock().unwrap().is_empty() {
-        return Ok(Value::Null);
-    }
-    match lobby_request(&state, "GET", "/v1/me", None, None).await {
-        Err(CmdError { status: Some(401), .. }) => {
-            store_secret(&state, "");
-            Ok(Value::Null)
+    {
+        let mut secret = state.secret.lock().unwrap();
+        if secret.is_empty() {
+            *secret = load_secret()?;
+            if secret.is_empty() {
+                return Ok(Value::Null);
+            }
         }
-        other => other,
     }
+    // 资料查询是只读操作。即使收到 401 也保留口令，由玩家决定是否退出。
+    lobby_request(&state, "GET", "/v1/me", None, None).await
 }
 
 #[tauri::command]
@@ -1061,8 +1094,14 @@ fn account_secret(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-fn account_logout(state: State<'_, AppState>) {
-    store_secret(&state, "");
+fn account_logout(state: State<'_, AppState>) -> CmdResult<()> {
+    match keyring_entry().and_then(|entry| entry.delete_credential()) {
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            state.secret.lock().unwrap().clear();
+            Ok(())
+        }
+        Err(_) => Err("无法从 Windows 移除登录口令，尚未退出。".into()),
+    }
 }
 
 #[tauri::command]
@@ -1116,6 +1155,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         None => app.path().app_data_dir()?,
     };
     std::fs::create_dir_all(&data_dir)?;
+    let first_run = fresh_profile(&data_dir);
     let settings = Settings::load(&data_dir);
     let catalog = catalog::load(&data_dir);
     let games_info = settings::games_info(&catalog);
@@ -1149,7 +1189,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         data_dir,
         settings: Mutex::new(settings),
         games: games.clone(),
-        secret: Mutex::new(load_secret()),
+        secret: Mutex::new(load_secret().unwrap_or_default()),
+        first_run,
         running: Mutex::new(HashSet::new()),
         pending_link: Mutex::new(parse_link(&args)),
         tray: Mutex::new(None),
@@ -1259,6 +1300,9 @@ async fn refresh_catalog(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-account")) {
+        std::process::exit(tauri::async_runtime::block_on(check_account()));
+    }
     tauri::Builder::default()
         // 单实例：第二个实例把参数交给已运行的实例后退出。
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -1335,6 +1379,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_empty_profiles_are_new() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(fresh_profile(dir.path()));
+        assert!(!fresh_profile(&dir.path().join("missing")));
+        std::fs::create_dir(dir.path().join("catalog")).unwrap();
+        assert!(!fresh_profile(dir.path()));
+    }
 
     #[test]
     fn links_and_urls() {

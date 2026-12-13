@@ -73,7 +73,7 @@ svg { display: block; width: 100%; height: 100%; }
   border-bottom: 1px solid white; box-shadow: inset 0 1px 2px #fff,0 1px 1px #007ac2,0 4px 15px #00458d40;
 }
 .brand { gap: 9px; color: #0464ae; font-size: 22px; font-weight: 900; letter-spacing: .6px; text-shadow: 0 2px 0 white,0 0 8px white; transform: skewX(-6deg); -webkit-text-stroke: .6px; }
-.brand img { width: 49px; transform: skewX(6deg); filter: drop-shadow(0 2px 2px #0072b8a8); }
+.brand img { width: 40px; height: 40px; border-radius: 29%; transform: skewX(6deg); filter: drop-shadow(0 2px 2px #0072b880); }
 .quick-links { margin-left: 65px; gap: 5px; }
 .quick-link {
   height: 42px; position: relative; gap: 7px; padding: 0 18px; border-radius: 22px;

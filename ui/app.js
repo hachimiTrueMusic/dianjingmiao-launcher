@@ -32,6 +32,8 @@ const state = {
   autoplay: !matchMedia('(prefers-reduced-motion: reduce)').matches,
   newsTab: '活动',
   me: null,
+  accountStatus: 'checking',
+  accountWarning: '',
   modal: null, // { type, ...options }
   lobby: { filter: 'all', status: new Map(), rooms: new Map(), loaded: false, error: false },
   info: {},
@@ -382,7 +384,7 @@ function scheduleBanner() {
 
 function renderQuickLinks() {
   const rooms = state.lobby.status.get(state.selected)?.rooms;
-  const name = state.me ? esc(state.me.nickname) : '登录 / 注册';
+  const name = state.me ? esc(state.me.nickname) : accountLabel();
   if (isClassic()) {
     const links = [
       ['lobby', I.users, '组队大厅'],
@@ -403,7 +405,7 @@ function renderQuickLinks() {
     `<button class="quick-link ${action === 'home' && state.view === 'home' ? 'current' : ''}" data-action="${action}">
       ${isY2K() ? ({ pad: I.play, people: I.users, cloud: I.cloud })[icon] : `<img src="./assets/${icon}.svg" alt="">`}${label}${action === 'lobby' && rooms ? `<span class="dot">${rooms > 99 ? '99+' : rooms}</span>` : ''}</button>`).join('');
   $('#profile').innerHTML = `<img src="./assets/icon.png" alt=""><span>${name}</span>${I.chevron}`;
-  $('#profile').title = state.me ? state.me.nickname : '登录 / 注册';
+  $('#profile').title = state.me ? state.me.nickname : name;
 }
 
 // ---------- 开始游戏区域 ----------
@@ -757,7 +759,7 @@ function cloudSaveSettings() {
     <div class="group">
       ${toggle('cloudSave', '启用云存档', '', '游戏保存时自动备份到云端；开始游戏前比对，不一致时按时间选择')}
     </div>
-    ${state.me ? '' : '<p class="group-hint warn">登录电警喵账号后才能使用云存档。</p>'}
+    ${state.me ? '' : `<p class="group-hint warn">${state.accountStatus === 'empty' ? '登录电警喵账号后才能使用云存档。' : accountLabel() + '，请在账号页检查连接。'}</p>`}
     <p class="group-label">游戏存档</p>
     <div class="group">${list}</div>
     <p class="group-hint">时间均为北京时间。何时备份由游戏决定（通常在游戏保存时）。每份存档最大 32 MB；同一游戏每分钟最多上传 1 次、每天 60 次，太频繁的保存会合并，稍后上传最新的一份。云端为每个游戏保留最近 3 份备份；用云端存档替换本地前，原本地存档会备份到启动器数据目录（每个游戏保留最近 5 份）。</p>
@@ -888,7 +890,7 @@ function lobbyModal(m) {
         <div class="lobby-stats">
           <div class="stat"><small>正在玩</small><strong>${state.lobby.loaded ? `${online ? '<span class="online-dot"></span>' : ''}${number.format(online)}` : '—'}</strong></div>
           <div class="stat"><small>房间与招募</small><strong>${rooms.length}</strong></div>
-          <div class="stat"><small>我的昵称</small><strong style="font-size:15px">${state.me ? esc(state.me.nickname) : '未登录'}</strong></div>
+          <div class="stat"><small>我的昵称</small><strong style="font-size:15px">${state.me ? esc(state.me.nickname) : accountLabel()}</strong></div>
         </div>
         <div class="rooms">${rooms.map(roomHtml).join('') || `<div class="empty">${I.users}${empty}</div>`}</div>
       </div>`,
@@ -899,8 +901,60 @@ function gameOptions(selected) {
   return state.catalog.map((g) => `<option value="${g.id}" ${g.id === selected ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
 }
 
+function accountLabel() {
+  return ({ checking: '正在连接', offline: '账号离线', rejected: '验证未通过', locked: '口令读取失败' })[state.accountStatus] ?? '登录 / 注册';
+}
+
+async function restoreAccount(firstRun = false, retry = true) {
+  state.accountStatus = 'checking';
+  renderQuickLinks();
+  if (state.modal?.type === 'account') {
+    Object.assign(state.modal, { reveal: false, secret: null });
+    renderModal();
+  }
+  try {
+    state.me = await api.account.me();
+    if (!state.me && firstRun) {
+      // 只有首次启动且凭据库确认没有口令时才自动注册。
+      state.me = await attempt(() => api.account.create());
+    }
+    state.accountStatus = state.me ? 'ready' : 'empty';
+    if (state.me?.saved === false) state.accountWarning = '口令未能保存到 Windows，请在关闭启动器前备份。';
+  } catch (error) {
+    state.accountStatus = error.status === 401 ? 'rejected' : error.status == null ? 'locked' : 'offline';
+    if (retry && (error.status === 0 || error.status >= 500)) {
+      setTimeout(() => {
+        if (state.accountStatus === 'offline' && state.modal?.type !== 'account') restoreAccount(false, false);
+      }, 3500);
+    }
+  }
+  renderQuickLinks();
+  const m = state.modal;
+  if (m?.type === 'account' && state.me) afterSignIn();
+  else if (m?.type === 'account' || m?.type === 'lobby' || (m?.type === 'settings' && m.tab === '云存档')) renderModal();
+  if (state.accountWarning) toast(state.accountWarning);
+}
+
+window.addEventListener('online', () => {
+  if (state.accountStatus === 'offline' && state.modal?.type !== 'account') restoreAccount();
+});
+
 function accountModal(m) {
-  if (!state.me) {
+  if (m.confirmLogout) {
+    return { compact: true, html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">已备份登录口令？</h3>
+      <p class="modal-sub">退出会移除本机的登录口令。仅凭昵称或玩家 ID 无法重新登录。</p>
+      <div class="form-actions"><button class="btn primary" data-action="account" autofocus>返回备份</button>
+        <button class="btn ghost danger" data-action="confirm-logout">确认退出</button></div></div>` };
+  }
+  const status = state.accountStatus;
+  if (status === 'checking' || status === 'locked') {
+    return { compact: true, html: `<div class="modal-body">
+      <h3 class="modal-title" id="modal-title">${accountLabel()}</h3>
+      ${status === 'checking' ? '<p class="modal-sub">正在检查本机账号…</p>' :
+        '<p class="modal-sub">暂时无法读取 Windows 保存的登录口令。</p><button class="btn primary block" data-action="retry-account">重新读取</button>'}</div>` };
+  }
+  if (!state.me && status === 'empty') {
     return {
       compact: true,
       html: `<div class="modal-body">
@@ -918,15 +972,17 @@ function accountModal(m) {
   return {
     compact: true,
     html: `<div class="modal-body">
-      <h3 class="modal-title" id="modal-title">我的账号</h3>
-      <form class="form" id="nickname-form" style="margin-bottom:22px">
+      <h3 class="modal-title" id="modal-title">${state.me ? '我的账号' : accountLabel()}</h3>
+      ${state.accountWarning ? `<p class="group-hint warn">${state.accountWarning}</p>` : ''}
+      ${state.me ? `<form class="form" id="nickname-form" style="margin-bottom:22px">
         <label class="field"><span>昵称 <small>所有游戏里都显示这个名字，最多 12 个字</small></span>
           <div class="secret-row"><input name="nickname" class="input" maxlength="12" required value="${esc(state.me.nickname)}">
             <button type="submit" class="btn primary">保存</button></div></label>
         <p class="form-error" role="alert" hidden></p>
-      </form>
+      </form>` : `<p class="modal-sub">${status === 'rejected' ? '服务器未接受本机口令。' : '暂时无法获取账号资料。'}本机口令已保留，可先备份再重试。</p>
+        <button class="btn primary block" style="margin-bottom:18px" data-action="retry-account">重新连接</button>`}
       <div class="group" style="margin-bottom:22px">
-        <div class="row"><span>玩家 ID</span><span class="mono">${esc(state.me.playerId)}</span></div>
+        ${state.me ? `<div class="row"><span>玩家 ID</span><span class="mono">${esc(state.me.playerId)}</span></div>` : ''}
         <div class="row row-stack"><span class="row-label"><span>登录口令<small>在其他电脑上输入口令即可登录同一账号，请妥善保管</small></span></span>
           <div class="secret-row"><input id="secret-field" class="input" type="password" readonly value="${m.secret ? esc(m.secret) : '••••••••••••••••'}">
             <button type="button" class="btn" data-action="reveal-secret">${m.reveal ? '隐藏' : '查看'}</button>
@@ -1044,6 +1100,11 @@ function requireAccount(next) {
 }
 
 function afterSignIn() {
+  state.accountStatus = 'ready';
+  if (state.me.saved === false) {
+    state.accountWarning = '口令未能保存到 Windows，请在关闭启动器前备份。';
+    toast(state.accountWarning);
+  }
   const next = state.modal?.after;
   renderQuickLinks();
   if (next === 'room') openModal({ type: 'room', gameId: state.lobby.lastFilter });
@@ -1231,6 +1292,7 @@ const actions = {
   },
   'back-to-lobby': () => openModal({ type: 'lobby', filter: state.lobby.lastFilter ?? 'all' }),
   account: () => openModal({ type: 'account' }),
+  'retry-account': () => restoreAccount(),
   folder: () => attempt(() => api.game.openFolder(state.selected)),
   'data-folder': () => attempt(() => api.openDataFolder()),
   'check-launcher-update': () => checkLauncherUpdate({ manual: true }),
@@ -1308,6 +1370,7 @@ const actions = {
     const m = state.modal;
     m.reveal = !m.reveal;
     m.secret = m.reveal ? await attempt(() => api.account.secret()) : null;
+    if (state.modal !== m || state.accountStatus === 'checking') return;
     renderModal();
     if (m.reveal) $('#secret-field').type = 'text';
   },
@@ -1315,9 +1378,12 @@ const actions = {
     const secret = await attempt(() => api.account.secret());
     if (secret) copy(secret);
   },
-  logout: async () => {
-    await attempt(() => api.account.logout());
+  logout: () => openModal({ type: 'account', confirmLogout: true }),
+  'confirm-logout': async () => {
+    if (!await attempt(() => api.account.logout())) return;
     state.me = null;
+    state.accountWarning = '';
+    state.accountStatus = 'empty';
     renderQuickLinks();
     openModal({ type: 'account' });
     toast('已退出登录');
@@ -1449,11 +1515,12 @@ el.modal.addEventListener('submit', async (event) => {
       toast('招募已发布');
     }
   } catch (error) {
-    if (error.status === 401) {
+    if (error.status === 401 && form.id !== 'login-form') {
       state.me = null;
+      state.accountStatus = 'rejected';
       renderQuickLinks();
       openModal({ type: 'account' });
-      toast('登录已失效，请重新登录');
+      toast('验证未通过，本机口令已保留');
       return;
     }
     errorBox.textContent = error.message || '暂时无法完成，请重试。';
@@ -1578,9 +1645,6 @@ fitToWindow();
   refreshLobby();
   // 启动几秒后在后台检查启动器更新。
   setTimeout(() => checkLauncherUpdate(), 4000);
-  // 第一次使用时自动创建账号：所有游戏都用这个账号的玩家 ID 和昵称，玩家什么都不用做。
-  state.me = info.signedIn ? await api.account.me().catch(() => null) : null;
-  if (!state.me && !(await api.account.secret())) state.me = await api.account.create().catch(() => null);
-  renderQuickLinks();
+  await restoreAccount(info.firstRun === true && !info.signedIn);
   if (info.pendingLink) openLink(info.pendingLink);
 })();

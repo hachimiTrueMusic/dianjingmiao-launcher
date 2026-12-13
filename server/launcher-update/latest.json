@@ -1,11 +1,11 @@
 {
-  "version": "1.0.11",
-  "notes": "新增 aero 和 y2k 两款皮肤，可在「设置 → 皮肤」随时切换或恢复原版。两款皮肤都有实时 3D 电警喵，也可以单独选择游戏原画。切换游戏时原画平滑过渡，未填写的游戏资料使用统一占位。",
-  "pub_date": "2026-12-12T17:54:21Z",
+  "version": "1.0.12",
+  "notes": "修复网络异常时误显示为未登录的问题。账号连接失败时保留本机口令，可在账号页备份口令并重新连接。退出登录前增加备份提醒。aero 和 y2k 左上角统一使用电警喵应用图标。",
+  "pub_date": "2026-12-13T04:14:23Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "DJMLauncher_1.0.11_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlhNdW43b0IyUlhQWGNLcGdGakdLOTlic3dnT005SFJiWkhleWYwbkx2dkxraFVvWUtCV1JtN00wWE1MaXovZzhDbjBIbUJBNGlqdUFNT1hBclhsQUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDk4MDYxCWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMV94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjExCmJtNEQ4Ry9LK2xoWTNzaVZGbU85SzNYQkJnN0xUa2cyRGVKbDRMY1JqR1BDWERzN0VhTWlvNlRZRksvSDcrU2Vmd2JoRnJPWW1JTnYvcjVmRlZoZURBPT0K"
+      "url": "DJMLauncher_1.0.12_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWhYNThBeEsxTlNVMENTMHRJNFpXbWZjZWZ0WURFbEtabnpGRTl5NkhEY1E0OU1vYlg4ZzhGR1luUWRHbHBUN3lFVldjSTVZNi9LdU9DUmIwVVVYTUhza1ByWjRFWEFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTM1MjYzCWZpbGU655S16K2m5Za15ZCv5Yqo5ZmoXzEuMC4xMl94NjQtc2V0dXAuZXhlCXZlcnNpb246MS4wLjEyCllkZzhFSUNYaVA0RTFBK09YQWVud3IxalhOTEZkejIxem9ONTdUazlEdm1iakpRUGtOa1V5akFwV1VLNTJIMGI4dmlvMnE5RHhVY1drUVk1MnZvUURBPT0K"
     }
   }
 }

@@ -51,7 +51,7 @@
   border-bottom: 1px solid #433e59; box-shadow: 0 2px 0 white,0 5px 12px #411d493b;
 }
 .brand { color: var(--ink); font-size: 20px; letter-spacing: -.5px; gap: 5px; }
-.brand img { content:url(assets/djm-pop.svg); width: 56px; filter: drop-shadow(0 1px white); }
+.brand img { width: 34px; height: 34px; margin-right: 4px; filter: drop-shadow(0 1px 1px #433e5966); }
 .brand::after { content: "Y2K"; color: white; background: var(--ink); font: italic 900 11px Arial; padding: 2px 5px; border-radius: 4px; text-shadow: none; -webkit-text-stroke: 0; }
 .quick-links { margin-left: 52px; gap: 4px; }
 .quick-link { height: 32px; font-size: 14px; color: var(--ink); padding: 0 17px; }
